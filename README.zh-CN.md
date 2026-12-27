@@ -70,6 +70,13 @@ flowchart LR
 | **`drycommit-driver-k8s`** | `KubernetesDryRunDriver`（保护 `kube-system` 等命名空间红线）、`KubernetesClusterPort` 与 Fabric8 `8.0.0` 适配器（服务端 `dryRun=All` 校验与 `resourceVersion` CAS 检查）。 |
 | **`drycommit-spring-ai-starter`** | `@HighRiskTool` 注解、Spring AI `2.1.1` `DryCommitSpringAiToolkit`、LangChain4j `1.25.0` `DryCommitLangChain4jToolkit` 与 Spring Boot `4.2.1` 自动装配（`DryCommitAutoConfiguration`）。 |
 
+## Milestone 3 跨生态放大器（`packages/mcp-gateway` 与 `packages/console-ui`）
+
+| 模块 | 核心能力 |
+| :--- | :--- |
+| **`@drycommit/mcp-gateway`** | 零代码 stdio/内存 MCP 代理（`drycommit-mcp-gateway`），在保持上游 `tools/list` Schema 不变的前提下仅追加 `commit_staged_plan`（`N + 1`）。支持声明式策略规则、只读工具零配置放行、`preflight-tool` 先读后写自动配对（`update_*`/`delete_*` → `get_*`、`write_file`/`edit_file` → `read_file`）、`dryRun` 参数探测、本地 CoW/FS 驱动委托、内置 SQL/Shell/密钥红线、熔断器及内置 localhost HTTP/SSE 会签控制台。 |
+| **`@drycommit/console-ui`** | React 19 组件库（`<BlastRadiusCard />`、`<CountersignConsole />`）与独立 Vite Web 控制台（`dist-web/`），可视化展示 `drycommit/v1` Diff、严重级别、脏追踪文件高亮、丢失导出符号、审批与拒绝反馈操作、实时 SSE 队列更新及离线 Receipt Inspector。 |
+
 ---
 
 ## 标准错误码（`drycommit/v1`）
@@ -97,6 +104,28 @@ pnpm test
 # 挂载到 DeepSeek Harness Profile
 dsh plugin --profile web add "file:/absolute/path/to/drycommit/packages/dsh-plugin"
 dsh --profile web --dump-config | grep -C 3 drycommit
+
+# 零代码包装任意 stdio MCP Server 并启动本地 HTTP/SSE 会签控制台
+pnpm --filter @drycommit/mcp-gateway exec drycommit-mcp-gateway \
+  --console-port 4318 \
+  -- node /path/to/upstream-mcp-server.js
+```
+
+### React 会签审查组件（`@drycommit/console-ui`）
+
+```tsx
+import '@drycommit/console-ui/styles.css'
+import { BlastRadiusCard } from '@drycommit/console-ui'
+
+export function Review({ receipt }: { receipt: RehearsalReceipt }) {
+  return (
+    <BlastRadiusCard
+      receipt={receipt}
+      onApprove={(planToken) => approvePlan(planToken)}
+      onReject={(planToken, feedback) => rejectPlan(planToken, feedback)}
+    />
+  )
+}
 ```
 
 ### JVM 企业级内核（`Milestone 2`）
@@ -132,10 +161,12 @@ drycommit/
 ├── AGENTS.md                        # 语言铁律与五条架构铁律
 ├── HANDOFF.md                       # 英文架构与工程交接文档
 ├── spec/schema/                     # 跨语言 drycommit/v1 JSON Schema 契约
-├── packages/                        # Milestone 1：TypeScript 与 DSH 生态
+├── packages/                        # Milestones 1 & 3：TypeScript、DSH、MCP 与 UI
 │   ├── core-ts/                     # @drycommit/core
 │   ├── driver-local-ts/             # @drycommit/driver-local
-│   └── dsh-plugin/                  # @drycommit/dsh-plugin
+│   ├── dsh-plugin/                  # @drycommit/dsh-plugin
+│   ├── mcp-gateway/                 # @drycommit/mcp-gateway
+│   └── console-ui/                  # @drycommit/console-ui
 └── jvm/                             # Milestone 2：Kotlin 2.4 + Java 21 企业级内核
     ├── drycommit-core-kt/
     ├── drycommit-driver-preflight/
@@ -146,9 +177,9 @@ drycommit/
 
 ## 演进路线
 
-- **Milestone 1（已完成）**：TypeScript 核心引擎、三大本地预演驱动、`@drycommit/dsh-plugin` 插件及全部 19 项单测与真实 DSH 端到端验收测试。
+- **Milestone 1（已完成）**：TypeScript 核心引擎、三大本地预演驱动与 `@drycommit/dsh-plugin` 插件（已在 DSH `0.3.0-rc.5` 上验证）。
 - **Milestone 2（已完成）**：Kotlin 2.4 + Java 21 核心内核（跨语言密码学字节级对齐）、`PreflightQueryDriver`（HTTP ETag/If-Match）、`JdbcSavepointDriver`（JSqlParser + H2 实测）、`KubernetesDryRunDriver`（Fabric8）与 Spring AI `2.1.1` / LangChain4j `1.25.0` Starter。
-- **Milestone 3（规划中）**：`@drycommit/mcp-gateway` 零代码 MCP 网关与 React 爆炸半径审查控制台。
+- **Milestone 3（已完成）**：`@drycommit/mcp-gateway` 零代码 MCP 代理网关（内置 HTTP/SSE 会签服务）与 `@drycommit/console-ui` React `<BlastRadiusCard />` / `<CountersignConsole />`（全部 28 项 TypeScript 单测、DOM、集成与真实 stdio 管道端到端测试通过）。
 
 ## 许可证
 

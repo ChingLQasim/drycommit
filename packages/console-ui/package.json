@@ -1,0 +1,50 @@
+{
+  "name": "@drycommit/console-ui",
+  "version": "0.1.0",
+  "description": "React BlastRadiusCard and human countersign review console for DryCommit",
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ChingLQasim/drycommit.git",
+    "directory": "packages/console-ui"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./styles.css": "./dist/styles.css",
+    "./web-dist": "./dist-web/index.html"
+  },
+  "files": [
+    "dist",
+    "dist-web",
+    "LICENSE"
+  ],
+  "peerDependencies": {
+    "react": "^18.0.0 || ^19.0.0",
+    "react-dom": "^18.0.0 || ^19.0.0"
+  },
+  "dependencies": {
+    "@drycommit/core": "workspace:*"
+  },
+  "devDependencies": {
+    "@testing-library/react": "^16.3.3",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "jsdom": "^31.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "vite": "^8.4.6"
+  },
+  "scripts": {
+    "build": "tsup && node -e \"import('node:fs').then(fs=>fs.copyFileSync('src/styles.css','dist/styles.css'))\" && vite build",
+    "dev": "vite",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "clean": "rm -rf dist dist-web *.tsbuildinfo"
+  }
+}

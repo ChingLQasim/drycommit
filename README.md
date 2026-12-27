@@ -70,6 +70,13 @@ flowchart LR
 | **`drycommit-driver-k8s`** | `KubernetesDryRunDriver` with protected namespace redlines (`kube-system`, etc.), `KubernetesClusterPort`, and Fabric8 `8.0.0` adapter (`dryRun=All` server-side apply & `resourceVersion` CAS checks). |
 | **`drycommit-spring-ai-starter`** | `@HighRiskTool` annotation, Spring AI `2.1.1` `DryCommitSpringAiToolkit`, LangChain4j `1.25.0` `DryCommitLangChain4jToolkit`, and Spring Boot `4.2.1` auto-configuration (`DryCommitAutoConfiguration`). |
 
+## Milestone 3 Ecosystem Amplifier (`packages/mcp-gateway` & `packages/console-ui`)
+
+| Package | Purpose |
+| :--- | :--- |
+| **`@drycommit/mcp-gateway`** | Zero-code stdio/in-memory MCP proxy (`drycommit-mcp-gateway`) that wraps arbitrary upstream MCP servers while preserving original `tools/list` schemas (`N + 1` via `commit_staged_plan`). Supports declarative rules, zero-config read-only bypass, automatic `preflight-tool` read-before-write pairing (`update_*`/`delete_*` → `get_*`, `write_file`/`edit_file` → `read_file`), `dryRun` flag probing, local CoW/FS driver delegation, built-in SQL/shell/secret redlines, thrashing circuit breaking, and an embedded localhost HTTP/SSE countersign server. |
+| **`@drycommit/console-ui`** | React 19 component library (`<BlastRadiusCard />`, `<CountersignConsole />`) and standalone Vite web console (`dist-web/`) rendering `drycommit/v1` diffs, severity badges, dirty tracked highlights, dropped exports, reviewer feedback controls, live SSE queue updates, and an offline Receipt Inspector. |
+
 ---
 
 ## Standard Error Codes (`drycommit/v1`)
@@ -97,6 +104,28 @@ pnpm test
 # Mount into a DeepSeek Harness profile
 dsh plugin --profile web add "file:/absolute/path/to/drycommit/packages/dsh-plugin"
 dsh --profile web --dump-config | grep -C 3 drycommit
+
+# Wrap any stdio MCP server with two-phase rehearsal and live web countersign console
+pnpm --filter @drycommit/mcp-gateway exec drycommit-mcp-gateway \
+  --console-port 4318 \
+  -- node /path/to/upstream-mcp-server.js
+```
+
+### React Countersign UI (`@drycommit/console-ui`)
+
+```tsx
+import '@drycommit/console-ui/styles.css'
+import { BlastRadiusCard } from '@drycommit/console-ui'
+
+export function Review({ receipt }: { receipt: RehearsalReceipt }) {
+  return (
+    <BlastRadiusCard
+      receipt={receipt}
+      onApprove={(planToken) => approvePlan(planToken)}
+      onReject={(planToken, feedback) => rejectPlan(planToken, feedback)}
+    />
+  )
+}
 ```
 
 ### JVM Enterprise Core (`Milestone 2`)
@@ -132,10 +161,12 @@ drycommit/
 ├── AGENTS.md                        # Language rules & 5 design invariants
 ├── HANDOFF.md                       # Architecture & engineering handoff spec
 ├── spec/schema/                     # Cross-language drycommit/v1 JSON schemas
-├── packages/                        # Milestone 1: TypeScript & DSH ecosystem
+├── packages/                        # Milestones 1 & 3: TypeScript, DSH, MCP & UI
 │   ├── core-ts/                     # @drycommit/core
 │   ├── driver-local-ts/             # @drycommit/driver-local
-│   └── dsh-plugin/                  # @drycommit/dsh-plugin
+│   ├── dsh-plugin/                  # @drycommit/dsh-plugin
+│   ├── mcp-gateway/                 # @drycommit/mcp-gateway
+│   └── console-ui/                  # @drycommit/console-ui
 └── jvm/                             # Milestone 2: Kotlin 2.4 + Java 21 enterprise kernel
     ├── drycommit-core-kt/
     ├── drycommit-driver-preflight/
@@ -146,9 +177,9 @@ drycommit/
 
 ## Roadmap
 
-- **Milestone 1 (Complete)**: TypeScript core engine, local drivers (`BashCowDriver`, `FsGuardDriver`, `CliDryRunDriver`), `@drycommit/dsh-plugin`, and 19/19 unit & real-DSH E2E acceptance tests.
+- **Milestone 1 (Complete)**: TypeScript core engine, local drivers (`BashCowDriver`, `FsGuardDriver`, `CliDryRunDriver`), and `@drycommit/dsh-plugin` (verified on DSH `0.3.0-rc.5`).
 - **Milestone 2 (Complete)**: Kotlin 2.4 + Java 21 core library with cross-language cryptographic parity, `PreflightQueryDriver` (HTTP ETag/If-Match), `JdbcSavepointDriver` (JSqlParser + H2 verified), `KubernetesDryRunDriver` (Fabric8), and Spring AI `2.1.1` / LangChain4j `1.25.0` starter.
-- **Milestone 3 (Planned)**: `@drycommit/mcp-gateway` zero-code proxy for arbitrary MCP servers and a React blast-radius review UI.
+- **Milestone 3 (Complete)**: `@drycommit/mcp-gateway` zero-code MCP proxy with HTTP/SSE countersign server and `@drycommit/console-ui` React `<BlastRadiusCard />` / `<CountersignConsole />` (28/28 TypeScript unit, DOM, integration, and stdio E2E tests passing).
 
 ## License
 

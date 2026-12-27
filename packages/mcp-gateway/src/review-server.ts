@@ -1,0 +1,332 @@
+import { readFile, stat } from 'node:fs/promises'
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { createRequire } from 'node:module'
+import * as path from 'node:path'
+import { DRYCOMMIT_PROTOCOL } from '@drycommit/core'
+import type { CountersignBroker, ReviewEvent } from './countersign-broker.js'
+
+const MAX_JSON_BODY_BYTES = 64 * 1024
+
+const MIME_TYPES: Readonly<Record<string, string>> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.map': 'application/json; charset=utf-8',
+}
+
+export interface ReviewHttpServerOptions {
+  readonly broker: CountersignBroker
+  readonly host?: string
+  readonly port?: number
+  readonly webDistDir?: string
+}
+
+function resolveDefaultWebDistDir(): string | undefined {
+  try {
+    const require = createRequire(import.meta.url)
+    const indexHtml = require.resolve('@drycommit/console-ui/web-dist')
+    return path.dirname(indexHtml)
+  } catch {
+    return undefined
+  }
+}
+
+function sendJson(
+  res: ServerResponse,
+  statusCode: number,
+  body: unknown,
+): void {
+  const payload = JSON.stringify(body)
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  })
+  res.end(payload)
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  const contentType = String(req.headers['content-type'] ?? '').toLowerCase()
+  if (!contentType.startsWith('application/json')) {
+    throw new HttpStatusError(415, 'Content-Type must be application/json.')
+  }
+  const chunks: Buffer[] = []
+  let total = 0
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    total += buf.length
+    if (total > MAX_JSON_BODY_BYTES) {
+      throw new HttpStatusError(413, 'Request body exceeds 64 KB limit.')
+    }
+    chunks.push(buf)
+  }
+  const text = Buffer.concat(chunks).toString('utf8')
+  try {
+    return JSON.parse(text)
+  } catch {
+    throw new HttpStatusError(400, 'Malformed JSON request body.')
+  }
+}
+
+class HttpStatusError extends Error {
+  public readonly statusCode: number
+  public constructor(statusCode: number, message: string) {
+    super(message)
+    this.statusCode = statusCode
+  }
+}
+
+export class ReviewHttpServer {
+  private readonly broker: CountersignBroker
+  private readonly host: string
+  private readonly requestedPort: number
+  private readonly webDistDir?: string
+  private server?: Server
+  private activeSseClients = new Set<ServerResponse>()
+  private unsubscribe?: () => void
+  private keepaliveTimer?: NodeJS.Timeout
+  private boundPort = 0
+
+  public constructor(options: ReviewHttpServerOptions) {
+    this.broker = options.broker
+    this.host = options.host ?? '127.0.0.1'
+    this.requestedPort = options.port ?? 0
+    this.webDistDir = options.webDistDir ?? resolveDefaultWebDistDir()
+  }
+
+  public get url(): string {
+    return `http://${this.host}:${this.boundPort}`
+  }
+
+  public get port(): number {
+    return this.boundPort
+  }
+
+  public async start(): Promise<string> {
+    if (this.server) {
+      return this.url
+    }
+
+    const server = createServer((req, res) => {
+      void this.handleRequest(req, res)
+    })
+
+    this.unsubscribe = this.broker.subscribe((event) => {
+      this.broadcastEvent(event)
+    })
+
+    this.keepaliveTimer = setInterval(() => {
+      for (const client of this.activeSseClients) {
+        client.write(': keepalive\n\n')
+      }
+    }, 15_000)
+    this.keepaliveTimer.unref()
+
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(this.requestedPort, this.host, () => {
+        server.removeListener('error', reject)
+        resolve()
+      })
+    })
+
+    const address = server.address()
+    if (!address || typeof address === 'string') {
+      throw new Error('Failed to determine bound HTTP review server address.')
+    }
+    this.server = server
+    this.boundPort = address.port
+    return this.url
+  }
+
+  public async close(): Promise<void> {
+    if (this.keepaliveTimer) {
+      clearInterval(this.keepaliveTimer)
+      this.keepaliveTimer = undefined
+    }
+    this.unsubscribe?.()
+    this.unsubscribe = undefined
+
+    for (const client of this.activeSseClients) {
+      client.end()
+    }
+    this.activeSseClients.clear()
+
+    if (!this.server) {
+      return
+    }
+    const server = this.server
+    this.server = undefined
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve())
+    })
+  }
+
+  private async handleRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<void> {
+    const method = req.method ?? 'GET'
+    const rawUrl = req.url ?? '/'
+    let parsedUrl: URL
+    try {
+      parsedUrl = new URL(rawUrl, `http://${this.host}`)
+    } catch {
+      sendJson(res, 400, { error: 'Invalid URL.' })
+      return
+    }
+    const pathname = parsedUrl.pathname
+
+    try {
+      if (method === 'GET' && pathname === '/api/health') {
+        sendJson(res, 200, { status: 'ok', protocol: DRYCOMMIT_PROTOCOL })
+        return
+      }
+
+      if (method === 'GET' && pathname === '/api/reviews') {
+        sendJson(res, 200, { items: this.broker.listReviews() })
+        return
+      }
+
+      if (method === 'GET' && pathname === '/api/events') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+        })
+        this.activeSseClients.add(res)
+        this.writeSse(res, {
+          type: 'snapshot',
+          items: this.broker.listReviews(),
+        })
+        req.on('close', () => {
+          this.activeSseClients.delete(res)
+        })
+        return
+      }
+
+      const decisionMatch = /^\/api\/reviews\/([^/]+)\/decision$/.exec(pathname)
+      if (method === 'POST' && decisionMatch) {
+        const planToken = decodeURIComponent(decisionMatch[1]!)
+        const body = await readJsonBody(req)
+        if (
+          body === null ||
+          typeof body !== 'object' ||
+          Array.isArray(body) ||
+          typeof (body as Record<string, unknown>).approved !== 'boolean'
+        ) {
+          throw new HttpStatusError(
+            400,
+            'Expected JSON object { approved: boolean, feedback?: string }.',
+          )
+        }
+        const record = body as Record<string, unknown>
+        if (
+          record.feedback !== undefined &&
+          typeof record.feedback !== 'string'
+        ) {
+          throw new HttpStatusError(400, 'Optional feedback must be a string.')
+        }
+        const existing = this.broker.getReview(planToken)
+        if (!existing) {
+          throw new HttpStatusError(404, `Review item '${planToken}' not found.`)
+        }
+        try {
+          const decision = this.broker.submitDecision(planToken, {
+            approved: record.approved as boolean,
+            feedback: record.feedback as string | undefined,
+          })
+          sendJson(res, 200, decision)
+        } catch (error) {
+          throw new HttpStatusError(
+            409,
+            error instanceof Error ? error.message : 'Decision conflict.',
+          )
+        }
+        return
+      }
+
+      if (method === 'GET' || method === 'HEAD') {
+        const served = await this.serveStaticAsset(pathname, method === 'HEAD', res)
+        if (served) {
+          return
+        }
+      }
+
+      sendJson(res, 404, { error: 'Not found.' })
+    } catch (error) {
+      if (error instanceof HttpStatusError) {
+        sendJson(res, error.statusCode, { error: error.message })
+        return
+      }
+      sendJson(res, 500, {
+        error: error instanceof Error ? error.message : 'Internal server error.',
+      })
+    }
+  }
+
+  private async serveStaticAsset(
+    pathname: string,
+    headOnly: boolean,
+    res: ServerResponse,
+  ): Promise<boolean> {
+    if (!this.webDistDir) {
+      return false
+    }
+    const rootResolved = path.resolve(this.webDistDir)
+    const relative = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '')
+    const candidate = path.resolve(rootResolved, relative)
+    if (candidate !== rootResolved && !candidate.startsWith(rootResolved + path.sep)) {
+      sendJson(res, 403, { error: 'Forbidden.' })
+      return true
+    }
+
+    let targetPath = candidate
+    try {
+      const info = await stat(targetPath)
+      if (!info.isFile()) {
+        targetPath = path.join(rootResolved, 'index.html')
+      }
+    } catch {
+      if (pathname.startsWith('/api/')) {
+        return false
+      }
+      targetPath = path.join(rootResolved, 'index.html')
+    }
+
+    try {
+      const data = await readFile(targetPath)
+      const ext = path.extname(targetPath).toLowerCase()
+      res.writeHead(200, {
+        'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
+        'Cache-Control': ext === '.html' ? 'no-store' : 'public, max-age=3600',
+      })
+      if (headOnly) {
+        res.end()
+      } else {
+        res.end(data)
+      }
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private broadcastEvent(event: ReviewEvent): void {
+    for (const client of this.activeSseClients) {
+      this.writeSse(client, event)
+    }
+  }
+
+  private writeSse(res: ServerResponse, event: ReviewEvent): void {
+    if (event.type === 'snapshot') {
+      res.write(`event: snapshot\ndata: ${JSON.stringify({ items: event.items })}\n\n`)
+    } else {
+      res.write(`event: review-updated\ndata: ${JSON.stringify(event.item)}\n\n`)
+    }
+  }
+}

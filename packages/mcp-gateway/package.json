@@ -1,0 +1,39 @@
+{
+  "name": "@drycommit/mcp-gateway",
+  "version": "0.1.0",
+  "description": "Zero-code MCP proxy wrapping arbitrary upstream MCP servers with DryCommit two-phase rehearsal and human countersign",
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ChingLQasim/drycommit.git",
+    "directory": "packages/mcp-gateway"
+  },
+  "type": "module",
+  "bin": {
+    "drycommit-mcp-gateway": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "@drycommit/console-ui": "workspace:*",
+    "@drycommit/core": "workspace:*",
+    "@drycommit/driver-local": "workspace:*",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^4.6.7"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "clean": "rm -rf dist *.tsbuildinfo"
+  }
+}

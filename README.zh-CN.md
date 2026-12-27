@@ -2,13 +2,15 @@
 
 # DryCommit
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
 **面向 AI Agent 的通用高危动作两阶段预演与爆炸半径控制引擎。**
 
-DryCommit 将传统“一阶段单盲开火”的高危工具调用（`bash`、`write`、`edit`、`str_replace_editor` 及外部发布运维 CLI）升级为安全的两阶段协议：
+DryCommit 将传统“一阶段单盲开火”的高危工具调用（`bash`、`write`、`edit`、`str_replace_editor`、SQL DML、HTTP 微服务变更、Kubernetes apply/delete 及外部发布 CLI）升级为安全的两阶段协议：
 
 > **Phase 1：隔离沙盘预演（`REHEARSAL_ONLY_NOT_COMMITTED`）** → **Agent 观察爆炸半径自我纠偏** → **Phase 2：加密凭证绑定提交（`commit_staged_plan`）**
 
-不同于返回生硬的“Permission Denied”报错或让人类盲批原始命令参数，DryCommit 在隔离的写时复制（CoW）影子工作区中执行本地变更预演，输出精确 Diff 与爆炸半径指标，让模型在真正写入工作区前自行发现并收窄误伤范围。
+不同于返回生硬的“Permission Denied”报错或让人类盲批原始参数，DryCommit 在隔离的写时复制（CoW）影子工作区、毫秒级 JDBC Savepoint 或只读 `--dry-run` 探针中完成预演，输出精确 Diff 与爆炸半径指标，让模型在真正落盘或提交前自行发现并收窄误伤范围。
 
 ---
 
@@ -16,7 +18,7 @@ DryCommit 将传统“一阶段单盲开火”的高危工具调用（`bash`、`
 
 ```mermaid
 flowchart LR
-    A["Agent 调用 bash / write / edit"] --> B{"风险分类器"}
+    A["Agent 调用 bash / write / edit / SQL / HTTP / K8s"] --> B{"风险分类器"}
     B -->|只读命令| C["放行执行原生工具"]
     B -->|绝对红线 / 熔断已开启| D["HARD_BLOCKED 回执（不签发 Token）"]
     B -->|高危动作| E["Phase 1：隔离沙盘预演"]
@@ -27,7 +29,7 @@ flowchart LR
     H -->|确认符合意图| I["commit_staged_plan(planToken, justification)"]
     I --> J["校验 HMAC + 前置指纹"]
     J -->|发生并发漂移| K["DC_ERR_STATE_DRIFT_CONFLICT"]
-    J -->|NEEDS_HUMAN_COUNTERSIGN| L["人工会签（userQuestions / ApprovalPanel）"]
+    J -->|NEEDS_HUMAN_COUNTERSIGN| L["人工会签（userQuestions / ApprovalPanel / Broker）"]
     L -->|拒绝| M["DC_ERR_HUMAN_REJECTED"]
     L -->|同意| N["二次校验指纹并应用暂存产物"]
     J -->|SELF_COMMITTABLE| N
@@ -38,19 +40,19 @@ flowchart LR
 ## 五条不可破坏的设计铁律
 
 1. **单一元工具复用（Zero Schema Bloat）**
-   保持原业务工具 Schema 不变，在执行层透明拦截高危调用，全局仅注册一个提交元工具：`commit_staged_plan(planToken, justification)`。
+   保持原业务工具 Schema 不变（`N` 个工具仅变为 `N + 1`），在执行层透明拦截高危调用，全局仅注册一个提交元工具：`commit_staged_plan(planToken, justification)`。
 2. **参数封存与前置状态指纹防 TOCTOU（Cryptographic Binding）**
-   `commit_staged_plan` 不接受任何业务参数。每份暂存计划通过 `HMAC_SHA256(secret, sessionId | toolName | canonicalJson(lockedArgs) | merkleRoot(preStateFingerprints) | expiresAtEpochMs)` 签名绑定；在人工会签前和最终落盘前都会复核前置指纹，发生并发修改立即以 `DC_ERR_STATE_DRIFT_CONFLICT` 中止。
+   `commit_staged_plan` 不接受任何业务参数。每份暂存计划通过 `HMAC_SHA256(secret, sessionId | toolName | canonicalJson(lockedArgs) | merkleRoot(preStateFingerprints) | expiresAtEpochMs)` 签名绑定——TypeScript 与 Kotlin/Java 两端字节级完全一致。在人工会签前和最终落盘前都会复核前置指纹，发生并发修改立即以 `DC_ERR_STATE_DRIFT_CONFLICT` 中止。
 3. **观测态回执而非硬拒绝（Observation over Hard-Deny）**
    Phase 1 拦截返回非错误的工具结果（`isError: false`，`executionPhase: "REHEARSAL_ONLY_NOT_COMMITTED"`），包含完整 `RehearsalReceipt` JSON，引导模型自我修正而非直接放弃任务。
 4. **零长锁与写时复制隔离（Zero Long-Held Locks & CoW Isolation）**
-   预演在独立影子目录（macOS APFS `COPYFILE_FICLONE` + `sandbox-exec` 断网与禁写隔离，Linux `unshare -Urn`）或只读 `--dry-run` 探针中完成。本地文件提交阶段直接原子应用预演捕获的确定性文件产物，不会二次重跑可能非确定性的 Shell 命令。
+   预演在独立影子目录（macOS APFS `COPYFILE_FICLONE` + `sandbox-exec` 断网与禁写隔离，Linux `unshare -Urn`）、毫秒级回滚的 JDBC Savepoint 或只读 `--dry-run` 探针中完成。本地文件提交直接原子应用预演捕获的确定性文件产物，不会二次重跑非确定性的 Shell 命令。
 5. **预演死循环熔断器（Thrashing Circuit Breaker）**
    同一会话内连续 `HARD_BLOCKED` 次数达到 `maxRehearsalAttempts`（默认 `3`）即触发熔断（`DC_ERR_THRASHING_CIRCUIT_OPEN`），后续高危调用直接短路拦截，不再启动沙箱子进程。
 
 ---
 
-## Milestone 1 三大预演驱动（`@drycommit/driver-local`）
+## Milestone 1 本地预演驱动（TypeScript — `@drycommit/driver-local`）
 
 | 驱动 | 拦截范围 | 预演机制 | 提交机制 |
 | :--- | :--- | :--- | :--- |
@@ -58,44 +60,58 @@ flowchart LR
 | **`FsGuardDriver`** | `write`、`edit`、`str_replace_editor` | 内存 Unified Diff、行数骤减检测（`>= 30` 行且缩水 `> 35%`）、剥离注释后的导出符号丢失检测、敏感路径与硬编码密钥扫描 | 校验原文件 SHA-256 指纹未漂移后，通过临时文件写入 + `rename` 原子落盘 |
 | **`CliDryRunDriver`** | `git push`、`npm/pnpm publish`、`kubectl apply/delete/patch/scale`、`docker rm/rmi/prune`、`terraform apply/destroy` | 只读预演探针（`git push --dry-run --porcelain`、`npm pack --dry-run --json`、`kubectl --dry-run=server`、`terraform plan`） | 校验前置状态指纹（`git HEAD` / `package.json` SHA-256）后执行封存的原命令 |
 
+## Milestone 2 企业级 JVM 内核（`jvm/` — Kotlin 2.4 + Java 21）
+
+| 模块 | 核心能力 |
+| :--- | :--- |
+| **`drycommit-core-kt`** | 零 Jackson 依赖的 `CanonicalJson`、`PreStateMerkle`、HMAC 绑定且线程安全的 `PlanVault`、`ThrashingCircuitBreaker`、Kotlin `dryCommitPolicy { ... }` DSL 及支持协程与阻塞 Java API 的 `DryCommitEngine`（规避 Jackson 2/3 类路径冲突）。 |
+| **`drycommit-driver-preflight`** | 声明式“先读后写” `PreflightQueryDriver` 与基于 JDK 21 `HttpClient` 的 `HttpEtagPreflightSpec`（只读 `GET` 探测 + `If-Match` CAS 提交，自动将 `412`/`409` 映射为 `DC_ERR_STATE_DRIFT_CONFLICT`）。 |
+| **`drycommit-driver-jdbc`** | `SqlAstAnalyzer`（JSqlParser 5.4 阻断 DDL、多语句批处理、无 `WHERE` 及 `1=1` 等永真条件）+ `JdbcSavepointDriver`（毫秒级 Savepoint 前后镜像、立即回滚释放锁、CAS 指纹提交）。 |
+| **`drycommit-driver-k8s`** | `KubernetesDryRunDriver`（保护 `kube-system` 等命名空间红线）、`KubernetesClusterPort` 与 Fabric8 `8.0.0` 适配器（服务端 `dryRun=All` 校验与 `resourceVersion` CAS 检查）。 |
+| **`drycommit-spring-ai-starter`** | `@HighRiskTool` 注解、Spring AI `2.1.1` `DryCommitSpringAiToolkit`、LangChain4j `1.25.0` `DryCommitLangChain4jToolkit` 与 Spring Boot `4.2.1` 自动装配（`DryCommitAutoConfiguration`）。 |
+
 ---
 
-## 标准错误码
+## 标准错误码（`drycommit/v1`）
 
 - `DC_ERR_TOKEN_NOT_FOUND_OR_EXPIRED` — 票据不存在、被伪造、跨会话或超过 TTL。
 - `DC_ERR_TOKEN_ALREADY_CONSUMED` — 一次性票据重放或并发提交竞争。
-- `DC_ERR_STATE_DRIFT_CONFLICT` — 预演与提交之间发生并发修改（防 TOCTOU）。
+- `DC_ERR_STATE_DRIFT_CONFLICT` — 文件、数据库行、HTTP `ETag` 或 K8s `resourceVersion` 在预演与提交之间发生并发漂移。
 - `DC_ERR_HUMAN_REJECTED` — 人工会签打回（携带 reviewer 填写的反馈意见）。
 - `DC_ERR_THRASHING_CIRCUIT_OPEN` — 连续触发 `HARD_BLOCKED` 达到阈值后会话熔断。
 
 ---
 
-## 安装与开发
+## 构建与测试
 
-### 环境要求
+### TypeScript / DeepSeek Harness（`Milestone 1`）
 
-- Node.js `>= 22.19.0`
-- `pnpm`（可通过 `corepack enable pnpm` 启用）
-- DeepSeek Harness（`@deepseek-ai/dsh` `>= 0.2.2-rc.1 < 1.0.0-0`，已在 `0.3.0-rc.5` 上完成验证）
-
-### 构建与测试
+- Node.js `>= 22.19.0`、`pnpm`、DeepSeek Harness（`>= 0.2.2-rc.1 < 1.0.0-0`，已在 `0.3.0-rc.5` 上验证）
 
 ```bash
 pnpm install
 pnpm build
 pnpm typecheck
 pnpm test
-```
 
-### 挂载到 DeepSeek Harness Profile
-
-```bash
-pnpm build
+# 挂载到 DeepSeek Harness Profile
 dsh plugin --profile web add "file:/absolute/path/to/drycommit/packages/dsh-plugin"
 dsh --profile web --dump-config | grep -C 3 drycommit
 ```
 
-### 插件配置（`cordis.patch.yml`）
+### JVM 企业级内核（`Milestone 2`）
+
+- JDK `>= 21`（通过 `options.release = 21` / `jvmTarget = JVM_21` 产出于 Java 21 字节码）
+
+```bash
+./gradlew check
+```
+
+（或通过根目录脚本：`pnpm build:jvm`、`pnpm test:jvm`。）
+
+---
+
+## 插件配置（`cordis.patch.yml`）
 
 | 配置项 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -116,18 +132,24 @@ drycommit/
 ├── AGENTS.md                        # 语言铁律与五条架构铁律
 ├── HANDOFF.md                       # 英文架构与工程交接文档
 ├── spec/schema/                     # 跨语言 drycommit/v1 JSON Schema 契约
-└── packages/
-    ├── core-ts/                     # @drycommit/core：PlanVault、HMAC、Diff、符号分析、熔断器
-    ├── driver-local-ts/             # @drycommit/driver-local：BashCow、FsGuard、CliDryRun 驱动
-    └── dsh-plugin/                  # @drycommit/dsh-plugin：DeepSeek Harness Cordis 插件
+├── packages/                        # Milestone 1：TypeScript 与 DSH 生态
+│   ├── core-ts/                     # @drycommit/core
+│   ├── driver-local-ts/             # @drycommit/driver-local
+│   └── dsh-plugin/                  # @drycommit/dsh-plugin
+└── jvm/                             # Milestone 2：Kotlin 2.4 + Java 21 企业级内核
+    ├── drycommit-core-kt/
+    ├── drycommit-driver-preflight/
+    ├── drycommit-driver-jdbc/
+    ├── drycommit-driver-k8s/
+    └── drycommit-spring-ai-starter/
 ```
 
 ## 演进路线
 
-- **Milestone 1（已完成）**：TypeScript 核心引擎、三大本地预演驱动、`@drycommit/dsh-plugin` 插件及全部 19 项单测与 DSH 端到端验收测试。
-- **Milestone 2（规划中）**：Kotlin 2.x + Java 21 企业级内核（`PreflightQueryDriver`、`JdbcSavepointDriver`、Spring AI / LangChain4j Starter）。
+- **Milestone 1（已完成）**：TypeScript 核心引擎、三大本地预演驱动、`@drycommit/dsh-plugin` 插件及全部 19 项单测与真实 DSH 端到端验收测试。
+- **Milestone 2（已完成）**：Kotlin 2.4 + Java 21 核心内核（跨语言密码学字节级对齐）、`PreflightQueryDriver`（HTTP ETag/If-Match）、`JdbcSavepointDriver`（JSqlParser + H2 实测）、`KubernetesDryRunDriver`（Fabric8）与 Spring AI `2.1.1` / LangChain4j `1.25.0` Starter。
 - **Milestone 3（规划中）**：`@drycommit/mcp-gateway` 零代码 MCP 网关与 React 爆炸半径审查控制台。
 
 ## 许可证
 
-[MIT](./LICENSE)
+本项目采用 **[MIT + No Capture License (MITNC-1.1)](./LICENSE)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.1`）。该许可证属于 **source-available（源码可用）** 许可证（非 OSI 开源许可证）：对除 [LICENSE](./LICENSE) 第 2 节所定义的排除方（Excluded Parties）以外的所有人授予类似 MIT 的自由使用、修改与商业分发权限。

@@ -5,3 +5,8 @@ coverage/
 .DS_Store
 .drycommit-tmp/
 *.log
+.gradle/
+build/
+**/build/
+.idea/
+

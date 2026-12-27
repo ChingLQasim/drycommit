@@ -4,7 +4,7 @@
   "type": "module",
   "version": "0.1.0",
   "description": "Two-Phase Action Rehearsal & Blast-Radius Control Engine for AI Agents",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/ChingLQasim/drycommit.git"
@@ -16,7 +16,9 @@
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run",
-    "clean": "pnpm -r clean"
+    "clean": "pnpm -r clean",
+    "build:jvm": "./gradlew assemble",
+    "test:jvm": "./gradlew test"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

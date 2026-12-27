@@ -1,0 +1,3 @@
+- insert:
+    - id: drycommit
+      name: "@drycommit/dsh-plugin"

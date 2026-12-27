@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ChingLQasim/drycommit/spec/schema/commit-staged-plan.schema.json",
+  "title": "DryCommit commit_staged_plan Input Schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["planToken", "justification"],
+  "properties": {
+    "planToken": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Exact planToken returned in RehearsalReceipt."
+    },
+    "justification": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Concise verification summary explaining why the observed blast radius and diffs are safe and match user intent."
+    }
+  }
+}

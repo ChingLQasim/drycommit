@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ChingLQasim/drycommit/spec/schema/rehearsal-receipt.schema.json",
+  "title": "DryCommit RehearsalReceipt (drycommit/v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "protocol",
+    "executionPhase",
+    "toolName",
+    "planToken",
+    "expiresAtEpochMs",
+    "policyVerdict",
+    "blastRadius",
+    "diffs",
+    "agentGuidance"
+  ],
+  "properties": {
+    "protocol": {
+      "const": "drycommit/v1"
+    },
+    "executionPhase": {
+      "const": "REHEARSAL_ONLY_NOT_COMMITTED"
+    },
+    "toolName": {
+      "type": "string",
+      "minLength": 1
+    },
+    "planToken": {
+      "type": ["string", "null"],
+      "description": "Opaque HMAC-bound token for commit_staged_plan, or null when HARD_BLOCKED."
+    },
+    "expiresAtEpochMs": {
+      "type": ["integer", "null"],
+      "description": "Unix epoch millisecond expiration for planToken, or null when HARD_BLOCKED."
+    },
+    "policyVerdict": {
+      "type": "string",
+      "enum": ["SELF_COMMITTABLE", "NEEDS_HUMAN_COUNTERSIGN", "HARD_BLOCKED"]
+    },
+    "errorCode": {
+      "type": "string",
+      "enum": [
+        "DC_ERR_TOKEN_NOT_FOUND_OR_EXPIRED",
+        "DC_ERR_TOKEN_ALREADY_CONSUMED",
+        "DC_ERR_STATE_DRIFT_CONFLICT",
+        "DC_ERR_HUMAN_REJECTED",
+        "DC_ERR_THRASHING_CIRCUIT_OPEN"
+      ]
+    },
+    "blastRadius": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["severity", "summary", "metrics", "warnings"],
+      "properties": {
+        "severity": {
+          "type": "string",
+          "enum": ["LOW", "MEDIUM", "HIGH", "CRITICAL"]
+        },
+        "summary": {
+          "type": "string"
+        },
+        "metrics": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "filesCreated",
+            "filesModified",
+            "filesDeleted",
+            "trackedDirtyFilesTouched",
+            "linesAdded",
+            "linesRemoved"
+          ],
+          "properties": {
+            "filesCreated": { "type": "integer", "minimum": 0 },
+            "filesModified": { "type": "integer", "minimum": 0 },
+            "filesDeleted": { "type": "integer", "minimum": 0 },
+            "trackedDirtyFilesTouched": { "type": "integer", "minimum": 0 },
+            "linesAdded": { "type": "integer", "minimum": 0 },
+            "linesRemoved": { "type": "integer", "minimum": 0 },
+            "droppedExports": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "shrinkagePercent": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            }
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "diffs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["target", "changeType", "preStateFingerprint", "preview"],
+        "properties": {
+          "target": { "type": "string" },
+          "changeType": {
+            "type": "string",
+            "enum": ["CREATE", "MODIFY", "DELETE", "CHMOD", "EXTERNAL"]
+          },
+          "preStateFingerprint": { "type": "string" },
+          "preview": { "type": "string" }
+        }
+      }
+    },
+    "agentGuidance": {
+      "type": "string"
+    }
+  }
+}

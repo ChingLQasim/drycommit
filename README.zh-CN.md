@@ -101,7 +101,10 @@ pnpm build
 pnpm typecheck
 pnpm test
 
-# 挂载到 DeepSeek Harness Profile
+# 从 GitHub Release 一键安装预构建包
+dsh plugin --profile web add -w "https://github.com/ChingLQasim/drycommit/releases/download/v0.1.0/drycommit-dsh-plugin-0.1.0.tgz"
+
+# 或从本地源码挂载到 DeepSeek Harness Profile
 dsh plugin --profile web add "file:/absolute/path/to/drycommit/packages/dsh-plugin"
 dsh --profile web --dump-config | grep -C 3 drycommit
 

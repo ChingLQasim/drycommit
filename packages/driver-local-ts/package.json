@@ -2,7 +2,7 @@
   "name": "@drycommit/driver-local",
   "version": "0.1.0",
   "description": "Local rehearsal drivers (BashCowDriver, FsGuardDriver, CliDryRunDriver) for DryCommit",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

@@ -2,7 +2,7 @@
   "name": "@drycommit/dsh-plugin",
   "version": "0.1.0",
   "description": "Two-Phase Action Rehearsal & Blast-Radius Control Engine for DeepSeek Harness",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/ChingLQasim/drycommit.git",
@@ -21,7 +21,8 @@
   "files": [
     "dist",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "dsh": {
     "bundle": {

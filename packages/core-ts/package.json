@@ -2,7 +2,7 @@
   "name": "@drycommit/core",
   "version": "0.1.0",
   "description": "Core protocol contracts, HMAC PlanVault, diff engine, symbol analyzer, and thrashing circuit breaker for DryCommit",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

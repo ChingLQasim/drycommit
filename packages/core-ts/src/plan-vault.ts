@@ -220,6 +220,9 @@ export class PlanVault<TArtifact = unknown> {
     const now = this.now()
     let removed = 0
     for (const [token, record] of this.records.entries()) {
+      if (record.state === 'COMMITTING') {
+        continue
+      }
       if (now > record.expiresAtEpochMs) {
         this.evictRecord(token)
         removed += 1
@@ -277,7 +280,15 @@ export class PlanVault<TArtifact = unknown> {
     }
     tokens.push(token)
     while (tokens.length > this.maxActivePerSession) {
-      const oldest = tokens.shift()
+      const evictIdx = tokens.findIndex((candidate) => {
+        const rec = this.records.get(candidate)
+        return rec === undefined || rec.state !== 'COMMITTING'
+      })
+      if (evictIdx < 0) {
+        // Every active token in this session is currently committing; never disrupt in-flight commits.
+        break
+      }
+      const [oldest] = tokens.splice(evictIdx, 1)
       if (oldest) {
         this.evictRecord(oldest)
       }
@@ -299,6 +310,9 @@ export class PlanVault<TArtifact = unknown> {
       if (tokens.length === 0) {
         this.sessionTokens.delete(record.sessionId)
       }
+    }
+    if (record.state === 'CONSUMED') {
+      return
     }
     try {
       this.onExpire?.(record)

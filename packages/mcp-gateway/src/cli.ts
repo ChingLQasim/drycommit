@@ -8,7 +8,10 @@ import {
   type CountersignMode,
 } from './countersign-broker.js'
 import { DryCommitMcpGateway } from './gateway.js'
-import type { McpGatewayPolicyConfig } from './policy.js'
+import {
+  validateAndCompilePolicy,
+  type McpGatewayPolicyConfig,
+} from './policy.js'
 import { ReviewHttpServer } from './review-server.js'
 
 interface CliOptions {
@@ -16,6 +19,7 @@ interface CliOptions {
   workspaceRoot?: string
   consolePort?: number
   consoleHost: string
+  consoleToken?: string
   ttlMs?: number
   maxAttempts?: number
   countersignMode?: CountersignMode
@@ -33,6 +37,7 @@ Options:
   --workspace <dir>              Workspace root for local-fs/local-bash drivers
   --console-port <port>          Start HTTP/SSE countersign console on given port (0 = ephemeral)
   --console-host <host>          Host for HTTP countersign console (default: 127.0.0.1)
+  --console-token <token>        Bearer token for review HTTP API (required when binding non-loopback; or DRYCOMMIT_CONSOLE_TOKEN)
   --ttl-ms <ms>                  Staged plan token lifetime in ms (default: 300000)
   --max-attempts <n>             Consecutive HARD_BLOCKED attempts before circuit opens (default: 3)
   --countersign-mode <mode>      console | reject-unattended | auto-approve
@@ -83,6 +88,9 @@ function parseArgs(argv: readonly string[]): CliOptions {
       }
       case '--console-host':
         options.consoleHost = nextValue()
+        break
+      case '--console-token':
+        options.consoleToken = nextValue()
         break
       case '--ttl-ms': {
         const parsed = Number(nextValue())
@@ -152,10 +160,13 @@ async function main(): Promise<void> {
       : {}),
   }
 
+  const compiledPolicy = validateAndCompilePolicy(mergedPolicy)
+
   const countersignMode: CountersignMode =
     options.countersignMode ??
     (options.consolePort !== undefined ? 'console' : 'reject-unattended')
 
+  const authToken = options.consoleToken ?? process.env.DRYCOMMIT_CONSOLE_TOKEN
   const broker = new CountersignBroker({ mode: countersignMode })
   let reviewServer: ReviewHttpServer | undefined
   if (options.consolePort !== undefined) {
@@ -163,6 +174,7 @@ async function main(): Promise<void> {
       broker,
       host: options.consoleHost,
       port: options.consolePort,
+      authToken,
     })
     const url = await reviewServer.start()
     // Stdio hygiene: never write diagnostics to stdout (reserved for MCP JSON-RPC).
@@ -184,7 +196,7 @@ async function main(): Promise<void> {
 
   const gateway = new DryCommitMcpGateway({
     upstreamClient,
-    policy: mergedPolicy,
+    policy: compiledPolicy,
     broker,
     countersignMode,
   })

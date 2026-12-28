@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   BlastRadiusCard,
@@ -151,5 +151,50 @@ describe('@drycommit/console-ui', () => {
       target: { value: '{ invalid json' },
     })
     expect(screen.getByRole('alert').textContent).toContain('INVALID_RECEIPT_JSON')
+  })
+
+  it('ignores malformed SSE review-updated payloads without crashing and accepts valid updates [M3]', async () => {
+    const listeners = new Map<string, Array<(ev: { data?: string }) => void>>()
+    class MockEventSource {
+      public constructor(_url: string) {}
+      public addEventListener(type: string, cb: (ev: { data?: string }) => void) {
+        const list = listeners.get(type) ?? []
+        list.push(cb)
+        listeners.set(type, list)
+      }
+      public close() {}
+    }
+    vi.stubGlobal('EventSource', MockEventSource)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ items: [] }), { status: 200 })),
+    )
+
+    render(<CountersignConsole apiBaseUrl="http://127.0.0.1:4318" enableSse />)
+
+    // Wait for initial /api/reviews fetch to finish before dispatching SSE events.
+    await waitFor(() => {
+      expect(screen.getByText(/Live gateway stream/i)).toBeTruthy()
+    })
+
+    const dispatch = (type: string, payload: unknown) => {
+      act(() => {
+        for (const cb of listeners.get(type) ?? []) {
+          cb({ data: JSON.stringify(payload) })
+        }
+      })
+    }
+
+    // Malformed event missing receipt.blastRadius must be safely ignored.
+    dispatch('review-updated', { planToken: 'pln_broken', toolName: 'bash', status: 'STAGED' })
+    expect(screen.getByText(/No staged plans yet/i)).toBeTruthy()
+
+    // Valid event must render cleanly and auto-select.
+    dispatch('review-updated', DEMO_REVIEW_ITEMS[0])
+    await waitFor(() => {
+      expect(screen.getByTestId('plan-token').textContent).toBe(
+        DEMO_WILDCARD_DELETE_RECEIPT.planToken,
+      )
+    })
   })
 })

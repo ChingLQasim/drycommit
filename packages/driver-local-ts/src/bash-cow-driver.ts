@@ -1,5 +1,6 @@
 import { execFile, spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { createReadStream } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -34,10 +35,62 @@ const HEAVY_READONLY_DIRS = new Set([
 
 const GIT_READONLY_SUBDIRS = new Set(['objects', 'hooks', 'lfs'])
 
+const DEFAULT_MAX_SNAPSHOT_FILES = 5000
+const DEFAULT_MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024
+
+class SnapshotLimitError extends Error {
+  public constructor(message: string) {
+    super(message)
+    this.name = 'SnapshotLimitError'
+  }
+}
+
+async function hashFileStreaming(absPath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = createHash('sha256')
+    const stream = createReadStream(absPath)
+    stream.on('data', (chunk) => hash.update(chunk))
+    stream.on('error', reject)
+    stream.on('end', () => resolve(hash.digest('hex')))
+  })
+}
+
+async function fingerprintFile(absPath: string, maxFileSizeBytes: number): Promise<string> {
+  const stat = await fs.stat(absPath)
+  if (stat.size > maxFileSizeBytes) {
+    const hex = await hashFileStreaming(absPath)
+    return `sha256:${hex}`
+  }
+  const buf = await fs.readFile(absPath)
+  return formatSha256Fingerprint(buf)
+}
+
+const DEGRADED_OUTSIDE_WRITE_PATTERNS: readonly RegExp[] = [
+  /(?:^|[;&|]\s*|\d?)>>?\s*(?:\/|~\/|\$HOME\/|\$\{HOME\}\/)/,
+  /(?:^|[;&|]\s*|\d?)>>?\s*\.\.(?:\/|\s|$)/,
+  /\btee\s+(?:-[a-zA-Z]+\s+)*(?:\/|~\/|\$HOME\/|\$\{HOME\}\/|\.\.\/)/,
+  /\b(?:rm|mv|cp|chmod|chown|touch|mkdir|truncate|ln)\b[^;&|\n]*\s(?:\/|~\/|\$HOME\/|\$\{HOME\}\/|\.\.\/)/,
+]
+
+function hasDegradedOutsideWrite(command: string): boolean {
+  return DEGRADED_OUTSIDE_WRITE_PATTERNS.some((pattern) => pattern.test(command))
+}
+
+export interface SandboxCapabilities {
+  readonly platform: NodeJS.Platform
+  readonly canApfsClone: boolean
+  readonly canMacSandboxExec: boolean
+  readonly canLinuxBwrap: boolean
+  readonly canLinuxUnshare: boolean
+  readonly hasWriteIsolation: boolean
+}
+
 export interface BashCowDriverOptions {
   readonly commandTimeoutMs?: number
   readonly maxAutoDeleteFiles?: number
   readonly maxSnapshotFiles?: number
+  readonly maxFileSizeBytes?: number
+  readonly capabilitiesOverride?: SandboxCapabilities
 }
 
 export interface OverlayMutation {
@@ -78,13 +131,6 @@ interface SnapshotEntry {
   readonly linkTarget?: string
 }
 
-interface SandboxCapabilities {
-  readonly platform: NodeJS.Platform
-  readonly canApfsClone: boolean
-  readonly canMacSandboxExec: boolean
-  readonly canLinuxUnshare: boolean
-}
-
 let cachedCapabilities: Promise<SandboxCapabilities> | null = null
 
 async function probeCapabilities(): Promise<SandboxCapabilities> {
@@ -96,6 +142,7 @@ async function probeCapabilities(): Promise<SandboxCapabilities> {
     const platform = process.platform
     let canApfsClone = false
     let canMacSandboxExec = false
+    let canLinuxBwrap = false
     let canLinuxUnshare = false
 
     if (platform === 'darwin') {
@@ -126,6 +173,39 @@ async function probeCapabilities(): Promise<SandboxCapabilities> {
         canMacSandboxExec = false
       }
     } else if (platform === 'linux') {
+      let probeDir: string | null = null
+      try {
+        probeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'drycommit-bwrap-'))
+        await execFileAsync(
+          'bwrap',
+          [
+            '--ro-bind',
+            '/',
+            '/',
+            '--bind',
+            probeDir,
+            probeDir,
+            '--dev',
+            '/dev',
+            '--proc',
+            '/proc',
+            '--unshare-net',
+            '--',
+            '/bin/sh',
+            '-c',
+            'true',
+          ],
+          { timeout: 2000 },
+        )
+        canLinuxBwrap = true
+      } catch {
+        canLinuxBwrap = false
+      } finally {
+        if (probeDir) {
+          await fs.rm(probeDir, { recursive: true, force: true }).catch(() => {})
+        }
+      }
+
       try {
         await execFileAsync('unshare', ['-Urn', 'true'], { timeout: 2000 })
         canLinuxUnshare = true
@@ -134,7 +214,15 @@ async function probeCapabilities(): Promise<SandboxCapabilities> {
       }
     }
 
-    return { platform, canApfsClone, canMacSandboxExec, canLinuxUnshare }
+    const hasWriteIsolation = canMacSandboxExec || canLinuxBwrap
+    return {
+      platform,
+      canApfsClone,
+      canMacSandboxExec,
+      canLinuxBwrap,
+      canLinuxUnshare,
+      hasWriteIsolation,
+    }
   })()
 
   return cachedCapabilities
@@ -171,11 +259,17 @@ function toPosixRel(root: string, absPath: string): string {
 export class BashCowDriver {
   private readonly commandTimeoutMs: number
   private readonly maxAutoDeleteFiles: number
+  private readonly maxSnapshotFiles: number
+  private readonly maxFileSizeBytes: number
+  private readonly capabilitiesOverride?: SandboxCapabilities
   private readonly activeArtifactDirs = new Set<string>()
 
   public constructor(options: BashCowDriverOptions = {}) {
     this.commandTimeoutMs = options.commandTimeoutMs ?? 5000
     this.maxAutoDeleteFiles = options.maxAutoDeleteFiles ?? 20
+    this.maxSnapshotFiles = options.maxSnapshotFiles ?? DEFAULT_MAX_SNAPSHOT_FILES
+    this.maxFileSizeBytes = options.maxFileSizeBytes ?? DEFAULT_MAX_FILE_SIZE_BYTES
+    this.capabilitiesOverride = options.capabilitiesOverride
   }
 
   public async rehearse(input: {
@@ -184,7 +278,58 @@ export class BashCowDriver {
     workdir?: string
     signal?: AbortSignal
   }): Promise<BashCowRehearsalResult> {
-    const caps = await probeCapabilities()
+    const caps = this.capabilitiesOverride ?? (await probeCapabilities())
+
+    if (caps.platform === 'win32') {
+      return {
+        policyVerdict: 'HARD_BLOCKED',
+        blastRadius: {
+          severity: 'CRITICAL',
+          summary:
+            'BashCowDriver shadow rehearsal is unsupported on Windows (POSIX shell and OS sandbox isolation required).',
+          metrics: {
+            filesCreated: 0,
+            filesModified: 0,
+            filesDeleted: 0,
+            trackedDirtyFilesTouched: 0,
+            linesAdded: 0,
+            linesRemoved: 0,
+          },
+          warnings: [
+            'CRITICAL: Shadow rehearsal requires macOS sandbox-exec or Linux bubblewrap (bwrap) and a POSIX /bin/sh environment.',
+          ],
+        },
+        diffs: [],
+        preStateFingerprints: [],
+        artifact: null,
+      }
+    }
+
+    if (!caps.hasWriteIsolation && hasDegradedOutsideWrite(input.command)) {
+      return {
+        policyVerdict: 'HARD_BLOCKED',
+        blastRadius: {
+          severity: 'CRITICAL',
+          summary:
+            'Blocked out-of-workspace write pattern because host lacks OS write-isolation sandbox (install bwrap on Linux).',
+          metrics: {
+            filesCreated: 0,
+            filesModified: 0,
+            filesDeleted: 0,
+            trackedDirtyFilesTouched: 0,
+            linesAdded: 0,
+            linesRemoved: 0,
+          },
+          warnings: [
+            'CRITICAL: Without sandbox-exec or bubblewrap (bwrap), absolute or traversal writes could mutate the real host filesystem during rehearsal.',
+          ],
+        },
+        diffs: [],
+        preStateFingerprints: [],
+        artifact: null,
+      }
+    }
+
     const realWorkspaceRoot = await fs.realpath(input.workspaceRoot)
     const relWorkdir = input.workdir
       ? path.relative(
@@ -217,16 +362,23 @@ export class BashCowDriver {
       }
     }
 
-    const rawTempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'drycommit-cow-'))
-    const tempRoot = await fs.realpath(rawTempRoot)
-    const shadowDir = path.join(tempRoot, 'work')
-    const stagedBlobsDir = path.join(tempRoot, 'staged')
-    await fs.mkdir(shadowDir, { recursive: true })
-    await fs.mkdir(stagedBlobsDir, { recursive: true })
-
+    let rawTempRoot: string | null = null
+    let tempRoot: string | null = null
+    let shadowDir: string | null = null
     let keepStagedDir = false
 
     try {
+      rawTempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'drycommit-cow-'))
+      tempRoot = await fs.realpath(rawTempRoot)
+      shadowDir = path.join(tempRoot, 'work')
+      const stagedBlobsDir = path.join(tempRoot, 'staged')
+      const isolatedHomeDir = path.join(tempRoot, 'home')
+      const isolatedTmpDir = path.join(tempRoot, 'tmp')
+      await fs.mkdir(shadowDir, { recursive: true })
+      await fs.mkdir(stagedBlobsDir, { recursive: true })
+      await fs.mkdir(isolatedHomeDir, { recursive: true })
+      await fs.mkdir(isolatedTmpDir, { recursive: true })
+
       const symlinkedHeavyDirs = new Set<string>()
       const preSnapshot = new Map<string, SnapshotEntry>()
       const preDirs = new Set<string>()
@@ -247,9 +399,55 @@ export class BashCowDriver {
         command: input.command,
         shadowWorkdir,
         tempRoot,
+        isolatedHomeDir,
+        isolatedTmpDir,
         caps,
         signal: input.signal,
       })
+
+      if (execOutcome.spawnError) {
+        return {
+          policyVerdict: 'HARD_BLOCKED',
+          blastRadius: {
+            severity: 'CRITICAL',
+            summary: `Failed to spawn sandboxed rehearsal process: ${execOutcome.spawnError}`,
+            metrics: {
+              filesCreated: 0,
+              filesModified: 0,
+              filesDeleted: 0,
+              trackedDirtyFilesTouched: 0,
+              linesAdded: 0,
+              linesRemoved: 0,
+            },
+            warnings: [`CRITICAL: Sandbox spawn error: ${execOutcome.spawnError}`],
+          },
+          diffs: [],
+          preStateFingerprints: [],
+          artifact: null,
+        }
+      }
+
+      if (execOutcome.aborted) {
+        return {
+          policyVerdict: 'HARD_BLOCKED',
+          blastRadius: {
+            severity: 'HIGH',
+            summary: 'Shadow rehearsal was aborted before completion.',
+            metrics: {
+              filesCreated: 0,
+              filesModified: 0,
+              filesDeleted: 0,
+              trackedDirtyFilesTouched: 0,
+              linesAdded: 0,
+              linesRemoved: 0,
+            },
+            warnings: ['WARNING: Rehearsal aborted by caller signal.'],
+          },
+          diffs: [],
+          preStateFingerprints: [],
+          artifact: null,
+        }
+      }
 
       // Harvest post-command state inside shadowDir.
       const postSnapshot = new Map<string, SnapshotEntry>()
@@ -320,18 +518,24 @@ export class BashCowDriver {
           const originalAbs = path.join(realWorkspaceRoot, relPath)
           let origBuf: Buffer | null = null
           let fp = pre.sha256 ? `sha256:${pre.sha256}` : ABSENT_FINGERPRINT
+          let preview = '@@ -0,0 +0,0 @@ (deleted)'
+          let deletedLines = 0
           try {
-            origBuf = await fs.readFile(originalAbs)
-            fp = formatSha256Fingerprint(origBuf)
+            if (pre.size > this.maxFileSizeBytes) {
+              fp = `sha256:${await hashFileStreaming(originalAbs)}`
+              preview = `@@ -1,? +0,0 @@ (large file ${pre.size} bytes deleted; preview omitted)`
+            } else {
+              origBuf = await fs.readFile(originalAbs)
+              fp = formatSha256Fingerprint(origBuf)
+              if (!isBinaryBuffer(origBuf)) {
+                const diff = computeUnifiedDiff(relPath, origBuf.toString('utf8'), null)
+                linesRemoved += diff.linesRemoved
+                deletedLines = origBuf.toString('utf8').split('\n').length
+                preview = diff.preview
+              }
+            }
           } catch {
             // Keep pre-snapshot fingerprint.
-          }
-
-          let preview = '@@ -0,0 +0,0 @@ (deleted)'
-          if (origBuf && !isBinaryBuffer(origBuf)) {
-            const diff = computeUnifiedDiff(relPath, origBuf.toString('utf8'), null)
-            linesRemoved += diff.linesRemoved
-            preview = diff.preview
           }
 
           if (gitStatus.trackedDirtyPaths.has(relPath)) {
@@ -356,7 +560,7 @@ export class BashCowDriver {
             preStateFingerprint: fp,
             preview,
             linesAdded: 0,
-            linesRemoved: origBuf && !isBinaryBuffer(origBuf) ? origBuf.toString('utf8').split('\n').length : 0,
+            linesRemoved: deletedLines,
           })
           diffs.push({ target: relPath, changeType: 'DELETE', preStateFingerprint: fp, preview })
           preStateFingerprints.push({ target: relPath, fingerprint: fp })
@@ -365,30 +569,41 @@ export class BashCowDriver {
 
         if (post.kind === 'file' && pre.kind === 'file') {
           const shadowAbs = path.join(shadowDir, relPath)
-          const postBuf = await fs.readFile(shadowAbs)
-          const postHash = formatSha256Fingerprint(postBuf).slice('sha256:'.length)
+          const isOversized =
+            pre.size > this.maxFileSizeBytes || post.size > this.maxFileSizeBytes
+          const postHash = isOversized
+            ? await hashFileStreaming(shadowAbs)
+            : formatSha256Fingerprint(await fs.readFile(shadowAbs)).slice('sha256:'.length)
           if (postHash !== pre.sha256 || post.mode !== pre.mode) {
             filesModified += 1
             const originalAbs = path.join(realWorkspaceRoot, relPath)
-            const origBuf = await fs.readFile(originalAbs)
-            const fp = formatSha256Fingerprint(origBuf)
             const stagedBlobPath = path.join(stagedBlobsDir, `${randomUUID()}.blob`)
-            await fs.writeFile(stagedBlobPath, postBuf)
-
+            let fp = pre.sha256 ? `sha256:${pre.sha256}` : ABSENT_FINGERPRINT
             let preview = '(binary file modified)'
             let added = 0
             let removed = 0
-            if (!isBinaryBuffer(origBuf) && !isBinaryBuffer(postBuf)) {
-              const diff = computeUnifiedDiff(
-                relPath,
-                origBuf.toString('utf8'),
-                postBuf.toString('utf8'),
-              )
-              added = diff.linesAdded
-              removed = diff.linesRemoved
-              linesAdded += added
-              linesRemoved += removed
-              preview = diff.preview
+
+            if (isOversized) {
+              fp = await fingerprintFile(originalAbs, this.maxFileSizeBytes)
+              await fs.copyFile(shadowAbs, stagedBlobPath)
+              preview = `(file exceeds diff preview size limit: ${post.size} bytes)`
+            } else {
+              const postBuf = await fs.readFile(shadowAbs)
+              const origBuf = await fs.readFile(originalAbs)
+              fp = formatSha256Fingerprint(origBuf)
+              await fs.writeFile(stagedBlobPath, postBuf)
+              if (!isBinaryBuffer(origBuf) && !isBinaryBuffer(postBuf)) {
+                const diff = computeUnifiedDiff(
+                  relPath,
+                  origBuf.toString('utf8'),
+                  postBuf.toString('utf8'),
+                )
+                added = diff.linesAdded
+                removed = diff.linesRemoved
+                linesAdded += added
+                linesRemoved += removed
+                preview = diff.preview
+              }
             }
 
             if (gitStatus.trackedDirtyPaths.has(relPath)) {
@@ -431,17 +646,21 @@ export class BashCowDriver {
         }
         filesCreated += 1
         const shadowAbs = path.join(shadowDir, relPath)
-        const postBuf = await fs.readFile(shadowAbs)
         const stagedBlobPath = path.join(stagedBlobsDir, `${randomUUID()}.blob`)
-        await fs.writeFile(stagedBlobPath, postBuf)
-
         let preview = '(binary file created)'
         let added = 0
-        if (!isBinaryBuffer(postBuf)) {
-          const diff = computeUnifiedDiff(relPath, null, postBuf.toString('utf8'))
-          added = diff.linesAdded
-          linesAdded += added
-          preview = diff.preview
+        if (post.size > this.maxFileSizeBytes) {
+          await fs.copyFile(shadowAbs, stagedBlobPath)
+          preview = `(file exceeds diff preview size limit: ${post.size} bytes)`
+        } else {
+          const postBuf = await fs.readFile(shadowAbs)
+          await fs.writeFile(stagedBlobPath, postBuf)
+          if (!isBinaryBuffer(postBuf)) {
+            const diff = computeUnifiedDiff(relPath, null, postBuf.toString('utf8'))
+            added = diff.linesAdded
+            linesAdded += added
+            preview = diff.preview
+          }
         }
 
         if (isSensitivePath(relPath)) {
@@ -510,6 +729,16 @@ export class BashCowDriver {
         severity = 'MEDIUM'
       }
 
+      if (!caps.hasWriteIsolation) {
+        warnings.push(
+          "WARNING: Host lacks OS write-isolation sandbox (install bubblewrap 'bwrap' on Linux); degraded rehearsal cannot guarantee write isolation outside workspace.",
+        )
+        policyVerdict = 'NEEDS_HUMAN_COUNTERSIGN'
+        if (severity === 'LOW' || severity === 'MEDIUM') {
+          severity = 'HIGH'
+        }
+      }
+
       const statusText = execOutcome.timedOut
         ? `timed out after ${this.commandTimeoutMs}ms`
         : `exited ${execOutcome.exitCode ?? 'null'}`
@@ -571,10 +800,36 @@ export class BashCowDriver {
           preStateFingerprints,
         },
       }
+    } catch (error) {
+      if (error instanceof SnapshotLimitError) {
+        return {
+          policyVerdict: 'HARD_BLOCKED',
+          blastRadius: {
+            severity: 'HIGH',
+            summary: error.message,
+            metrics: {
+              filesCreated: 0,
+              filesModified: 0,
+              filesDeleted: 0,
+              trackedDirtyFilesTouched: 0,
+              linesAdded: 0,
+              linesRemoved: 0,
+            },
+            warnings: [`CRITICAL: ${error.message}`],
+          },
+          diffs: [],
+          preStateFingerprints: [],
+          artifact: null,
+        }
+      }
+      throw error
     } finally {
-      await fs.rm(shadowDir, { recursive: true, force: true }).catch(() => {})
-      if (!keepStagedDir) {
-        await fs.rm(tempRoot, { recursive: true, force: true }).catch(() => {})
+      if (shadowDir) {
+        await fs.rm(shadowDir, { recursive: true, force: true }).catch(() => {})
+      }
+      const rootToClean = tempRoot ?? rawTempRoot
+      if (!keepStagedDir && rootToClean) {
+        await fs.rm(rootToClean, { recursive: true, force: true }).catch(() => {})
       }
     }
   }
@@ -588,8 +843,7 @@ export class BashCowDriver {
       const targetAbs = this.resolveSafeTarget(artifact.workspaceRoot, mutation.relPath)
       let currentFp: string = ABSENT_FINGERPRINT
       try {
-        const buf = await fs.readFile(targetAbs)
-        currentFp = formatSha256Fingerprint(buf)
+        currentFp = await fingerprintFile(targetAbs, this.maxFileSizeBytes)
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
           throw error
@@ -641,8 +895,13 @@ export class BashCowDriver {
       await fs.mkdir(dir, { recursive: true })
       const tmpPath = path.join(dir, `.drycommit-tmp-${randomUUID()}`)
       try {
-        const content = await fs.readFile(mutation.stagedBlobPath)
-        await fs.writeFile(tmpPath, content)
+        const blobStat = await fs.stat(mutation.stagedBlobPath)
+        if (blobStat.size > this.maxFileSizeBytes) {
+          await fs.copyFile(mutation.stagedBlobPath, tmpPath)
+        } else {
+          const content = await fs.readFile(mutation.stagedBlobPath)
+          await fs.writeFile(tmpPath, content)
+        }
         if (mutation.mode !== undefined) {
           await fs.chmod(tmpPath, mutation.mode)
         }
@@ -700,6 +959,8 @@ export class BashCowDriver {
     preSnapshot: Map<string, SnapshotEntry>,
     preDirs: Set<string>,
   ): Promise<void> {
+    let copiedFiles = 0
+
     const copyDirRecursive = async (
       srcDir: string,
       dstDir: string,
@@ -713,13 +974,17 @@ export class BashCowDriver {
 
         if (entry.isDirectory()) {
           if (!insideGit && HEAVY_READONLY_DIRS.has(entry.name)) {
-            await fs.symlink(srcAbs, dstAbs, 'dir')
-            symlinkedHeavyDirs.add(rel)
+            if (caps.hasWriteIsolation) {
+              await fs.symlink(srcAbs, dstAbs, 'dir')
+              symlinkedHeavyDirs.add(rel)
+            }
             continue
           }
           if (insideGit && GIT_READONLY_SUBDIRS.has(entry.name)) {
-            await fs.symlink(srcAbs, dstAbs, 'dir')
-            symlinkedHeavyDirs.add(rel)
+            if (caps.hasWriteIsolation) {
+              await fs.symlink(srcAbs, dstAbs, 'dir')
+              symlinkedHeavyDirs.add(rel)
+            }
             continue
           }
           await fs.mkdir(dstAbs, { recursive: true })
@@ -742,12 +1007,20 @@ export class BashCowDriver {
         }
 
         if (entry.isFile()) {
+          copiedFiles += 1
+          if (copiedFiles > this.maxSnapshotFiles) {
+            throw new SnapshotLimitError(
+              `Workspace exceeds maxSnapshotFiles (${this.maxSnapshotFiles}); shadow rehearsal aborted to prevent unbounded disk/memory usage.`,
+            )
+          }
           const stat = await fs.stat(srcAbs)
           await this.cloneFile(srcAbs, dstAbs, caps)
           let sha256: string | undefined
           if (!insideGit) {
-            const buf = await fs.readFile(srcAbs)
-            sha256 = formatSha256Fingerprint(buf).slice('sha256:'.length)
+            sha256 =
+              stat.size > this.maxFileSizeBytes
+                ? await hashFileStreaming(srcAbs)
+                : formatSha256Fingerprint(await fs.readFile(srcAbs)).slice('sha256:'.length)
           }
           preSnapshot.set(rel, {
             kind: 'file',
@@ -859,9 +1132,28 @@ export class BashCowDriver {
     command: string
     shadowWorkdir: string
     tempRoot: string
+    isolatedHomeDir: string
+    isolatedTmpDir: string
     caps: SandboxCapabilities
     signal?: AbortSignal
-  }): Promise<{ exitCode: number | null; stdout: string; stderr: string; timedOut: boolean }> {
+  }): Promise<{
+    exitCode: number | null
+    stdout: string
+    stderr: string
+    timedOut: boolean
+    aborted: boolean
+    spawnError?: string
+  }> {
+    if (input.signal?.aborted) {
+      return {
+        exitCode: null,
+        stdout: '',
+        stderr: 'Aborted before sandbox launch.',
+        timedOut: false,
+        aborted: true,
+      }
+    }
+
     let bin = '/bin/sh'
     let args = ['-c', input.command]
 
@@ -869,6 +1161,27 @@ export class BashCowDriver {
       const profile = buildSeatbeltProfile(input.tempRoot)
       bin = '/usr/bin/sandbox-exec'
       args = ['-p', profile, '/bin/sh', '-c', input.command]
+    } else if (input.caps.canLinuxBwrap) {
+      bin = 'bwrap'
+      args = [
+        '--ro-bind',
+        '/',
+        '/',
+        '--bind',
+        input.tempRoot,
+        input.tempRoot,
+        '--dev',
+        '/dev',
+        '--proc',
+        '/proc',
+        '--unshare-net',
+        '--chdir',
+        input.shadowWorkdir,
+        '--',
+        '/bin/sh',
+        '-c',
+        input.command,
+      ]
     } else if (input.caps.canLinuxUnshare) {
       bin = 'unshare'
       args = ['-Urn', '/bin/sh', '-c', input.command]
@@ -878,7 +1191,10 @@ export class BashCowDriver {
       let stdout = ''
       let stderr = ''
       let timedOut = false
+      let aborted = false
+      let spawnError: string | undefined
       let finished = false
+      let killEscalationTimer: NodeJS.Timeout | undefined
 
       const child = spawn(bin, args, {
         cwd: input.shadowWorkdir,
@@ -886,6 +1202,8 @@ export class BashCowDriver {
         detached: true,
         env: {
           ...process.env,
+          HOME: input.isolatedHomeDir,
+          TMPDIR: input.isolatedTmpDir,
           DRYCOMMIT_REHEARSAL: '1',
         },
       })
@@ -894,21 +1212,37 @@ export class BashCowDriver {
         if (child.pid !== undefined) {
           try {
             process.kill(-child.pid, sig)
+            return
           } catch {
-            // Process may already have exited.
+            // Fall back to direct child kill.
           }
+        }
+        try {
+          child.kill(sig)
+        } catch {
+          // Process may already have exited.
+        }
+      }
+
+      const terminateProcessGroup = () => {
+        killGroup('SIGTERM')
+        if (!killEscalationTimer) {
+          killEscalationTimer = setTimeout(() => {
+            killGroup('SIGKILL')
+          }, 500)
+          killEscalationTimer.unref()
         }
       }
 
       const timer = setTimeout(() => {
         timedOut = true
-        killGroup('SIGTERM')
-        setTimeout(() => killGroup('SIGKILL'), 500).unref()
+        terminateProcessGroup()
       }, this.commandTimeoutMs)
       timer.unref()
 
       const onAbort = () => {
-        killGroup('SIGTERM')
+        aborted = true
+        terminateProcessGroup()
       }
       input.signal?.addEventListener('abort', onAbort, { once: true })
 
@@ -923,11 +1257,16 @@ export class BashCowDriver {
         if (finished) return
         finished = true
         clearTimeout(timer)
+        if (killEscalationTimer) {
+          clearTimeout(killEscalationTimer)
+          killEscalationTimer = undefined
+        }
         input.signal?.removeEventListener('abort', onAbort)
-        resolve({ exitCode, stdout, stderr, timedOut })
+        resolve({ exitCode, stdout, stderr, timedOut, aborted, spawnError })
       }
 
       child.on('error', (err) => {
+        spawnError = err.message
         stderr += err.message
         done(1)
       })

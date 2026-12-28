@@ -40,6 +40,21 @@ class CoreParityAndVaultTest {
             val actualSig = vault.computeSignature(sessionId, toolName, lockedArgs, expectedMerkle, expiresAt)
             assertEquals(expectedSig, actualSig)
         }
+
+        // Boundary numbers must be byte-identical to JS JSON.stringify / packages/core-ts.
+        val boundaryNumbers = linkedMapOf<String, Any?>(
+            "bigSci" to 1e21,
+            "bigPlain" to 1e20,
+            "smallPlain" to 1e-4,
+            "smallSix" to 1e-6,
+            "smallSci" to 1e-7,
+            "negZero" to -0.0,
+            "pow63" to 9223372036854775808.0,
+        )
+        assertEquals(
+            """{"bigPlain":100000000000000000000,"bigSci":1e+21,"negZero":0,"pow63":9223372036854776000,"smallPlain":0.0001,"smallSci":1e-7,"smallSix":0.000001}""",
+            CanonicalJson.stringify(boundaryNumbers),
+        )
     }
 
     @Test
@@ -157,6 +172,100 @@ class CoreParityAndVaultTest {
 
         assertThrows(IllegalArgumentException::class.java) {
             CommitStagedPlanInput.fromJson("""{"planToken":"p","justification":"j","sql":"DROP TABLE x"}""")
+        }
+    }
+
+    @Test
+    fun protectsCommittingRecordsAndSkipsOnEvictForConsumed() {
+        var nowMs = 1_000_000L
+        val mutableClock = object : Clock() {
+            override fun getZone() = ZoneOffset.UTC
+            override fun withZone(zone: java.time.ZoneId) = this
+            override fun instant() = Instant.ofEpochMilli(nowMs)
+        }
+        val evicted = mutableListOf<String>()
+
+        PlanVault<String>(
+            defaultTtl = Duration.ofSeconds(1),
+            maxActivePerSession = 2,
+            clock = mutableClock,
+            onEvict = { evicted.add(it.planToken) },
+        ).use { vault ->
+            val base = SealPlanRequest(
+                sessionId = "sess-evict",
+                toolName = "t",
+                lockedArgs = emptyMap(),
+                preStateFingerprints = emptyList(),
+                policyVerdict = PolicyVerdict.SELF_COMMITTABLE,
+                blastRadius = BlastRadius(BlastSeverity.LOW, "ok", BlastRadiusMetrics()),
+                diffs = emptyList(),
+                artifact = "a",
+            )
+            val committing = vault.seal(base)
+            vault.beginCommit(committing.planToken, "sess-evict")
+            val second = vault.seal(base)
+            val third = vault.seal(base)
+            assertEquals(listOf(second.planToken), evicted)
+
+            nowMs += 2_000L
+            assertEquals(1, vault.pruneExpired())
+            assertEquals(listOf(second.planToken, third.planToken), evicted)
+
+            vault.completeCommit(committing.planToken)
+            assertEquals(1, vault.pruneExpired())
+            assertEquals(listOf(second.planToken, third.planToken), evicted)
+        }
+    }
+
+    @Test
+    fun failsClosedWithoutBrokerAndInvalidatesTokenWhenCommitThrows() {
+        var commitAttempts = 0
+        var shouldFailCommit = false
+        var driverVerdict = PolicyVerdict.NEEDS_HUMAN_COUNTERSIGN
+        var driverSeverity = BlastSeverity.HIGH
+        val fakeDriver = object : RehearsalDriver<String> {
+            override val driverId = "fake"
+            override fun supports(toolName: String, args: Map<String, Any?>) = true
+            override suspend fun rehearse(toolName: String, args: Map<String, Any?>, context: ExecutionContext) =
+                DriverOutcome.Staged(
+                    suggestedVerdict = driverVerdict,
+                    blastRadius = BlastRadius(driverSeverity, "Mutation", BlastRadiusMetrics(filesModified = 1)),
+                    diffs = emptyList(),
+                    preStateFingerprints = emptyList(),
+                    artifact = "payload",
+                )
+            override suspend fun verifyPreState(artifact: String) {}
+            override suspend fun commit(artifact: String): String {
+                commitAttempts++
+                if (shouldFailCommit) throw RuntimeException("upstream timeout after mutation")
+                return "ok"
+            }
+        }
+
+        DryCommitEngine(listOf(fakeDriver)).use { engine ->
+            val ctx = ExecutionContext("sess-engine")
+            val r1 = (engine.executeOrRehearseBlocking("mutate", emptyMap(), ctx) as EngineExecutionResult.Rehearsed).receipt
+            val unattendedEx = assertThrows(DryCommitException::class.java) {
+                engine.commitStagedPlanBlocking(CommitStagedPlanInput(r1.planToken!!, "Try unattended"), ctx)
+            }
+            assertEquals(DryCommitErrorCode.DC_ERR_HUMAN_REJECTED, unattendedEx.code)
+            assertEquals(0, commitAttempts)
+
+            // When commit() throws, token must be invalidated so retry cannot double-apply side effects.
+            driverVerdict = PolicyVerdict.SELF_COMMITTABLE
+            driverSeverity = BlastSeverity.LOW
+            shouldFailCommit = true
+            val r2 = (engine.executeOrRehearseBlocking("mutate", emptyMap(), ctx) as EngineExecutionResult.Rehearsed).receipt
+            assertThrows(RuntimeException::class.java) {
+                engine.commitStagedPlanBlocking(CommitStagedPlanInput(r2.planToken!!, "Commit once"), ctx)
+            }
+            assertEquals(1, commitAttempts)
+
+            val replayEx = assertThrows(DryCommitException::class.java) {
+                engine.commitStagedPlanBlocking(CommitStagedPlanInput(r2.planToken!!, "Retry commit"), ctx)
+            }
+            assertEquals(DryCommitErrorCode.DC_ERR_TOKEN_ALREADY_CONSUMED, replayEx.code)
+            assertEquals(1, commitAttempts)
         }
     }
 }

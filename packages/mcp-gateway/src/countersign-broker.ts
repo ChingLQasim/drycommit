@@ -20,8 +20,17 @@ export type ReviewEvent =
 export interface CountersignBrokerOptions {
   readonly mode?: CountersignMode
   readonly handler?: CountersignHandler
+  readonly maxHistoryItems?: number
   readonly now?: () => number
 }
+
+const DEFAULT_MAX_HISTORY_ITEMS = 200
+const FINALIZED_STATUSES = new Set<ReviewItemStatus>([
+  'APPROVED',
+  'REJECTED',
+  'EXPIRED',
+  'DRIFTED',
+])
 
 interface Waiter {
   resolve: (decision: CountersignDecision) => void
@@ -31,6 +40,7 @@ interface Waiter {
 export class CountersignBroker {
   private readonly mode: CountersignMode
   private readonly handler?: CountersignHandler
+  private readonly maxHistoryItems: number
   private readonly now: () => number
   private readonly items = new Map<string, PendingReviewItem>()
   private readonly waiters = new Map<string, Waiter>()
@@ -39,6 +49,7 @@ export class CountersignBroker {
   public constructor(options: CountersignBrokerOptions = {}) {
     this.mode = options.mode ?? (options.handler ? 'console' : 'reject-unattended')
     this.handler = options.handler
+    this.maxHistoryItems = options.maxHistoryItems ?? DEFAULT_MAX_HISTORY_ITEMS
     this.now = options.now ?? (() => Date.now())
   }
 
@@ -62,6 +73,7 @@ export class CountersignBroker {
       expiresAtEpochMs: input.expiresAtEpochMs,
     }
     this.items.set(item.planToken, item)
+    this.pruneHistory()
     this.emit({ type: 'review-updated', item })
     return item
   }
@@ -170,6 +182,7 @@ export class CountersignBroker {
       ...(feedback ? { reviewerFeedback: feedback } : {}),
     }
     this.items.set(planToken, updated)
+    this.pruneHistory()
     this.emit({ type: 'review-updated', item: updated })
 
     const waiter = this.waiters.get(planToken)
@@ -210,6 +223,7 @@ export class CountersignBroker {
       ...(feedback ? { reviewerFeedback: feedback } : {}),
     }
     this.items.set(planToken, updated)
+    this.pruneHistory()
     this.emit({ type: 'review-updated', item: updated })
   }
 
@@ -239,7 +253,22 @@ export class CountersignBroker {
       })
       this.waiters.delete(token)
     }
+    this.items.clear()
     this.listeners.clear()
+  }
+
+  private pruneHistory(): void {
+    if (this.items.size <= this.maxHistoryItems) {
+      return
+    }
+    for (const [token, item] of this.items.entries()) {
+      if (this.items.size <= this.maxHistoryItems) {
+        break
+      }
+      if (FINALIZED_STATUSES.has(item.status)) {
+        this.items.delete(token)
+      }
+    }
   }
 
   private recordOutcome(
@@ -258,6 +287,7 @@ export class CountersignBroker {
       ...(feedback ? { reviewerFeedback: feedback } : {}),
     }
     this.items.set(planToken, updated)
+    this.pruneHistory()
     this.emit({ type: 'review-updated', item: updated })
   }
 

@@ -109,10 +109,13 @@ dsh plugin --profile web add "file:/absolute/path/to/drycommit/packages/dsh-plug
 dsh --profile web --dump-config | grep -C 3 drycommit
 
 # 零代码包装任意 stdio MCP Server 并启动本地 HTTP/SSE 会签控制台
+# （绑定非回环地址时必须通过 --console-token 或 DRYCOMMIT_CONSOLE_TOKEN 配置鉴权令牌）
 pnpm --filter @drycommit/mcp-gateway exec drycommit-mcp-gateway \
   --console-port 4318 \
   -- node /path/to/upstream-mcp-server.js
 ```
+
+> **平台支持说明（`BashCowDriver`）**：macOS 使用 APFS `COPYFILE_FICLONE` + `sandbox-exec` 写与网络隔离。Linux 优先使用 bubblewrap（`bwrap`）实现完整只读根与网络隔离；未安装 `bwrap` 时自动降级（阻断越界写入模式、跳过依赖目录符号链接并强制要求 `NEEDS_HUMAN_COUNTERSIGN`）。Windows 暂不支持 `BashCowDriver` 影子执行（显式返回 `HARD_BLOCKED`）。
 
 ### React 会签审查组件（`@drycommit/console-ui`）
 

@@ -216,6 +216,7 @@ export function apply(ctx: Context, config: Config = {}): DryCommitPluginHandles
         preApprovedCalls.delete(exec.token)
 
         const record = vault.beginCommit(args.planToken, sessionId)
+        let commitStarted = false
         try {
           // Always check TOCTOU pre-state drift BEFORE prompting human countersign.
           await verifyArtifactPreState(record.artifact)
@@ -277,11 +278,21 @@ export function apply(ctx: Context, config: Config = {}): DryCommitPluginHandles
                     { planToken: record.planToken, outcome },
                   )
                 }
+              } else {
+                // Fail closed when no human countersign channel is mounted.
+                vault.invalidate(record.planToken)
+                cleanupArtifact(record.artifact)
+                throw new DryCommitError(
+                  DryCommitErrorCode.HUMAN_REJECTED,
+                  `No human countersign service ('userQuestions' or 'approval') is mounted in this host; refusing to auto-commit NEEDS_HUMAN_COUNTERSIGN plan '${record.planToken}'.`,
+                  { planToken: record.planToken },
+                )
               }
             }
           }
 
           // Re-verify fingerprints immediately before committing (human review may take minutes).
+          commitStarted = true
           const output = await commitArtifact(record.artifact)
           vault.completeCommit(record.planToken)
           circuitBreaker.recordCleanProgress(sessionId)
@@ -296,10 +307,14 @@ export function apply(ctx: Context, config: Config = {}): DryCommitPluginHandles
           }
         } catch (error) {
           if (error instanceof DryCommitError) {
-            if (error.code === DryCommitErrorCode.STATE_DRIFT_CONFLICT) {
+            if (error.code === DryCommitErrorCode.STATE_DRIFT_CONFLICT || commitStarted) {
               vault.invalidate(record.planToken)
               cleanupArtifact(record.artifact)
             }
+          } else if (commitStarted) {
+            // Side effects may already have been applied; invalidate token to prevent replay.
+            vault.invalidate(record.planToken)
+            cleanupArtifact(record.artifact)
           } else {
             vault.abortCommitToStaged(record.planToken)
           }

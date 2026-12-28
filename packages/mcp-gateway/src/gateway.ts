@@ -43,6 +43,8 @@ import {
 } from './countersign-broker.js'
 import {
   classifyMcpToolCall,
+  validateAndCompilePolicy,
+  type CompiledMcpGatewayPolicy,
   type McpGatewayPolicyConfig,
   type McpRehearsalStrategy,
   type McpToolInfo,
@@ -227,7 +229,7 @@ export class DryCommitMcpGateway {
   public readonly circuitBreaker: ThrashingCircuitBreaker
   public readonly broker: CountersignBroker
 
-  private readonly policy: McpGatewayPolicyConfig
+  private readonly policy: CompiledMcpGatewayPolicy
   private readonly defaultSessionId: string
   private readonly bashDriver: BashCowDriver
   private readonly fsDriver: FsGuardDriver
@@ -235,7 +237,7 @@ export class DryCommitMcpGateway {
 
   public constructor(options: DryCommitMcpGatewayOptions) {
     this.upstreamClient = options.upstreamClient
-    this.policy = options.policy ?? {}
+    this.policy = validateAndCompilePolicy(options.policy ?? {})
     this.defaultSessionId = options.sessionId ?? 'mcp-stdio-session'
     this.broker =
       options.broker ??
@@ -259,7 +261,9 @@ export class DryCommitMcpGateway {
       defaultTtlMs: this.policy.ttlMs ?? 300_000,
       onExpire: (record) => {
         this.cleanupArtifact(record.artifact as GatewayArtifact)
-        this.broker.markStatus(record.planToken, 'EXPIRED', 'Plan token expired.')
+        if (record.state === 'STAGED') {
+          this.broker.markStatus(record.planToken, 'EXPIRED', 'Plan token expired.')
+        }
       },
     })
 
@@ -552,7 +556,8 @@ export class DryCommitMcpGateway {
       const beforeLines = splitLines(preflightText).length
       const afterLines = nextContent !== null ? splitLines(nextContent).length : beforeLines
       let shrinkagePercent: number | undefined
-      if (nextContent !== null && beforeLines >= 10 && afterLines < beforeLines) {
+      const minLinesForShrinkage = this.policy.minLinesForShrinkage ?? 30
+      if (nextContent !== null && beforeLines >= minLinesForShrinkage && afterLines < beforeLines) {
         shrinkagePercent = ((beforeLines - afterLines) / beforeLines) * 100
         if (shrinkagePercent >= (this.policy.shrinkageThreshold ?? 0.35) * 100) {
           warnings.push(
@@ -768,6 +773,7 @@ export class DryCommitMcpGateway {
       )
     }
 
+    let commitStarted = false
     try {
       // Invariant 2: Verify pre-state fingerprints BEFORE human countersign.
       await this.verifyArtifactPreState(record.artifact)
@@ -793,6 +799,7 @@ export class DryCommitMcpGateway {
       // Invariant 2: Re-verify pre-state fingerprints IMMEDIATELY BEFORE applying changes.
       await this.verifyArtifactPreState(record.artifact)
 
+      commitStarted = true
       const output = await this.commitArtifact(record.artifact)
       this.vault.completeCommit(record.planToken)
       this.broker.markStatus(record.planToken, 'APPROVED')
@@ -813,8 +820,23 @@ export class DryCommitMcpGateway {
           this.vault.invalidate(record.planToken)
           this.cleanupArtifact(record.artifact)
           this.broker.markStatus(record.planToken, 'DRIFTED', error.message)
+        } else if (commitStarted) {
+          this.vault.invalidate(record.planToken)
+          this.cleanupArtifact(record.artifact)
+          this.broker.markStatus(record.planToken, 'REJECTED', error.message)
         }
         return toTextResult(error.message, true)
+      }
+      if (commitStarted) {
+        // Side effects may already have been applied upstream; invalidate token to prevent double-apply replay.
+        const msg =
+          `Commit failed after execution started for '${record.planToken}': ` +
+          `${error instanceof Error ? error.message : String(error)}. ` +
+          'Token invalidated to prevent duplicate side effects; inspect target state and re-rehearse if needed.'
+        this.vault.invalidate(record.planToken)
+        this.cleanupArtifact(record.artifact)
+        this.broker.markStatus(record.planToken, 'REJECTED', msg)
+        return toTextResult(msg, true)
       }
       this.vault.abortCommitToStaged(record.planToken)
       return toTextResult(

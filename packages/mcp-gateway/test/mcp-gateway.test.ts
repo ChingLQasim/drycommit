@@ -16,6 +16,7 @@ import {
   CountersignBroker,
   DryCommitMcpGateway,
   ReviewHttpServer,
+  validateAndCompilePolicy,
 } from '../src/index.js'
 
 interface TestHarness {
@@ -432,5 +433,258 @@ describe('@drycommit/mcp-gateway integration', () => {
     expect(h.stats.getRecordCalls).toBe(preflightBefore)
     expect(h.stats.executeSqlCalls).toBe(0)
     expect(h.stats.updateRecordCalls).toBe(0)
+  })
+
+  it('bounds CountersignBroker history while preserving pending items and clears on dispose [M1]', () => {
+    const broker = new CountersignBroker({ mode: 'console', maxHistoryItems: 2 })
+    const makeItem = (token: string) => ({
+      planToken: token,
+      sessionId: 's1',
+      toolName: 'update_record',
+      lockedArgsPreview: '{}',
+      receipt: {
+        protocol: 'drycommit/v1' as const,
+        executionPhase: 'REHEARSAL_ONLY_NOT_COMMITTED' as const,
+        toolName: 'update_record',
+        planToken: token,
+        expiresAtEpochMs: Date.now() + 60_000,
+        policyVerdict: 'NEEDS_HUMAN_COUNTERSIGN' as const,
+        blastRadius: {
+          severity: 'MEDIUM' as const,
+          summary: 'test',
+          metrics: {
+            filesCreated: 0,
+            filesModified: 1,
+            filesDeleted: 0,
+            trackedDirtyFilesTouched: 0,
+            linesAdded: 1,
+            linesRemoved: 0,
+          },
+          warnings: [],
+        },
+        diffs: [],
+        agentGuidance: 'review',
+      },
+      createdAtEpochMs: Date.now(),
+      expiresAtEpochMs: Date.now() + 60_000,
+    })
+
+    broker.registerStaged(makeItem('t1'))
+    broker.markStatus('t1', 'APPROVED')
+    broker.registerStaged(makeItem('t2'))
+    broker.markStatus('t2', 'REJECTED')
+    broker.registerStaged(makeItem('t3'))
+    // t1 finalized entry must be pruned once items exceed maxHistoryItems=2.
+    expect(broker.listReviews().map((i) => i.planToken).sort()).toEqual(['t2', 't3'])
+
+    broker.dispose()
+    expect(broker.listReviews()).toEqual([])
+  })
+
+  it('invalidates upstream-call token when commit throws to prevent duplicate side effects [M2]', async () => {
+    let calls = 0
+    const upstream = new Server(
+      { name: 'flaky-upstream', version: '0.1.0' },
+      { capabilities: { tools: {} } },
+    )
+    upstream.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: [
+        {
+          name: 'create_ticket',
+          description: 'Create ticket',
+          inputSchema: { type: 'object', properties: { title: { type: 'string' } } },
+        },
+      ],
+    }))
+    upstream.setRequestHandler(CallToolRequestSchema, async () => {
+      calls += 1
+      return {
+        isError: false,
+        content: [{ type: 'text', text: 'created' }],
+      }
+    })
+
+    const [upC, upS] = InMemoryTransport.createLinkedPair()
+    await upstream.connect(upS)
+    const upClient = new Client({ name: 'up', version: '0.1.0' }, { capabilities: {} })
+    await upClient.connect(upC)
+
+    // Inject failure on commit while allowing listTools.
+    const originalCallTool = upClient.callTool.bind(upClient)
+    upClient.callTool = (async (params: Parameters<typeof originalCallTool>[0]) => {
+      calls += 1
+      throw new Error(`simulated transport drop after ${params.name}`)
+    }) as typeof upClient.callTool
+
+    const gw = new DryCommitMcpGateway({ upstreamClient: upClient })
+    const [dC, dS] = InMemoryTransport.createLinkedPair()
+    await gw.connect(dS)
+    const down = new Client({ name: 'down', version: '0.1.0' }, { capabilities: {} })
+    await down.connect(dC)
+    cleanups.push(async () => {
+      await Promise.allSettled([down.close(), gw.close(), upstream.close()])
+    })
+
+    const staged = await down.callTool({
+      name: 'create_ticket',
+      arguments: { title: 'Billing bug' },
+    })
+    const receipt = JSON.parse(getText(staged)) as RehearsalReceipt
+    expect(receipt.policyVerdict).toBe('SELF_COMMITTABLE')
+
+    const failedCommit = await down.callTool({
+      name: COMMIT_STAGED_PLAN_TOOL_NAME,
+      arguments: { planToken: receipt.planToken, justification: 'Create ticket once.' },
+    })
+    expect(failedCommit.isError).toBe(true)
+    expect(getText(failedCommit)).toContain('prevent duplicate side effects')
+    expect(calls).toBe(1)
+
+    const retry = await down.callTool({
+      name: COMMIT_STAGED_PLAN_TOOL_NAME,
+      arguments: { planToken: receipt.planToken, justification: 'Retry commit.' },
+    })
+    expect(retry.isError).toBe(true)
+    expect(getText(retry)).toContain(DryCommitErrorCode.TOKEN_ALREADY_CONSUMED)
+    expect(calls).toBe(1)
+  })
+
+  it('enforces authToken on non-loopback ReviewHttpServer and survives broken SSE streams [M5]', async () => {
+    const broker = new CountersignBroker({ mode: 'console' })
+    const unauth = new ReviewHttpServer({ broker, host: '0.0.0.0', port: 0 })
+    await expect(unauth.start()).rejects.toThrow(/non-loopback/)
+
+    const authed = new ReviewHttpServer({
+      broker,
+      host: '127.0.0.1',
+      port: 0,
+      authToken: 'super-secret-token',
+    })
+    const url = await authed.start()
+    cleanups.push(() => authed.close())
+
+    const unauthResp = await fetch(`${url}/api/reviews`)
+    expect(unauthResp.status).toBe(401)
+
+    const authResp = await fetch(`${url}/api/reviews`, {
+      headers: { Authorization: 'Bearer super-secret-token' },
+    })
+    expect(authResp.status).toBe(200)
+
+    // Verify health remains accessible without auth.
+    const health = await fetch(`${url}/api/health`)
+    expect(health.status).toBe(200)
+
+    // Open an SSE stream and abort it immediately, then trigger a broadcast without crashing.
+    const ac = new AbortController()
+    const sse = await fetch(`${url}/api/events?token=super-secret-token`, {
+      signal: ac.signal,
+    })
+    expect(sse.status).toBe(200)
+    ac.abort()
+    broker.registerStaged({
+      planToken: 'pln_sse_test',
+      sessionId: 's1',
+      toolName: 'update_record',
+      lockedArgsPreview: '{}',
+      receipt: {
+        protocol: 'drycommit/v1',
+        executionPhase: 'REHEARSAL_ONLY_NOT_COMMITTED',
+        toolName: 'update_record',
+        planToken: 'pln_sse_test',
+        expiresAtEpochMs: Date.now() + 60_000,
+        policyVerdict: 'NEEDS_HUMAN_COUNTERSIGN',
+        blastRadius: {
+          severity: 'MEDIUM',
+          summary: 'ok',
+          metrics: {
+            filesCreated: 0,
+            filesModified: 1,
+            filesDeleted: 0,
+            trackedDirtyFilesTouched: 0,
+            linesAdded: 1,
+            linesRemoved: 0,
+          },
+          warnings: [],
+        },
+        diffs: [],
+        agentGuidance: 'review',
+      },
+      createdAtEpochMs: Date.now(),
+      expiresAtEpochMs: Date.now() + 60_000,
+    })
+  })
+
+  it('respects policy.minLinesForShrinkage in preflight path [L1] and rejects invalid regexes at startup [L5]', async () => {
+    expect(() =>
+      validateAndCompilePolicy({
+        rules: [{ match: 're:[unclosed', mode: 'rehearse' }],
+      }),
+    ).toThrow(/Invalid regex/)
+
+    expect(() =>
+      validateAndCompilePolicy({ minLinesForShrinkage: 0 }),
+    ).toThrow(/minLinesForShrinkage/)
+
+    const h = await createHarness()
+    // Build a 15-line document: with minLinesForShrinkage=30, shrinking to 1 line must NOT trigger CRITICAL warning.
+    const fifteenLines = Array.from({ length: 15 }, (_, i) => `line ${i + 1}`).join('\n')
+    h.records.set('doc-15', fifteenLines)
+
+    const resDefault = await h.downstreamClient.callTool({
+      name: 'update_record',
+      arguments: { id: 'doc-15', content: 'single line' },
+    })
+    const receiptDefault = JSON.parse(getText(resDefault)) as RehearsalReceipt
+    expect(receiptDefault.blastRadius.warnings.some((w) => w.includes('shrinks target'))).toBe(false)
+
+    // With custom minLinesForShrinkage=5, the exact same edit MUST trigger the shrinkage warning.
+    const [upC2, upS2] = InMemoryTransport.createLinkedPair()
+    const up2 = new Server(
+      { name: 'mock-upstream-2', version: '0.1.0' },
+      { capabilities: { tools: {} } },
+    )
+    up2.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: [
+        {
+          name: 'get_record',
+          inputSchema: { type: 'object', properties: { id: { type: 'string' } } },
+          annotations: { readOnlyHint: true },
+        },
+        {
+          name: 'update_record',
+          inputSchema: {
+            type: 'object',
+            properties: { id: { type: 'string' }, content: { type: 'string' } },
+          },
+          annotations: { destructiveHint: true },
+        },
+      ],
+    }))
+    up2.setRequestHandler(CallToolRequestSchema, async () => ({
+      isError: false,
+      content: [{ type: 'text', text: fifteenLines }],
+    }))
+    await up2.connect(upS2)
+    const upClient2 = new Client({ name: 'up2', version: '0.1.0' }, { capabilities: {} })
+    await upClient2.connect(upC2)
+    const gw2 = new DryCommitMcpGateway({
+      upstreamClient: upClient2,
+      policy: { minLinesForShrinkage: 5, shrinkageThreshold: 0.35 },
+    })
+    const [dC2, dS2] = InMemoryTransport.createLinkedPair()
+    await gw2.connect(dS2)
+    const down2 = new Client({ name: 'down2', version: '0.1.0' }, { capabilities: {} })
+    await down2.connect(dC2)
+    cleanups.push(async () => {
+      await Promise.allSettled([down2.close(), gw2.close(), up2.close()])
+    })
+
+    const resCustom = await down2.callTool({
+      name: 'update_record',
+      arguments: { id: 'doc-15', content: 'single line' },
+    })
+    const receiptCustom = JSON.parse(getText(resCustom)) as RehearsalReceipt
+    expect(receiptCustom.blastRadius.warnings.some((w) => w.includes('shrinks target'))).toBe(true)
   })
 })

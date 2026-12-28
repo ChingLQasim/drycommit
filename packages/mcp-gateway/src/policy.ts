@@ -133,13 +133,43 @@ function escapeRegexChar(ch: string): string {
   return ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-export function matchToolPattern(pattern: string, toolName: string): boolean {
+export interface CompiledHardBlockPattern extends HardBlockPattern {
+  readonly compiledRegex: RegExp
+}
+
+export interface CompiledMcpToolRule extends McpToolRule {
+  readonly compiledMatch: RegExp | null
+  readonly compiledHardBlockPatterns: readonly CompiledHardBlockPattern[]
+}
+
+export interface CompiledMcpGatewayPolicy extends McpGatewayPolicyConfig {
+  readonly compiledRules: readonly CompiledMcpToolRule[]
+}
+
+const VALID_MODES = new Set(['bypass', 'hard-block', 'rehearse'])
+const VALID_VERDICTS = new Set(['SELF_COMMITTABLE', 'NEEDS_HUMAN_COUNTERSIGN'])
+const VALID_SEVERITIES = new Set(['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'])
+const VALID_STRATEGY_KINDS = new Set([
+  'preflight-tool',
+  'dry-run-arg',
+  'local-fs',
+  'local-bash',
+  'inspect-args',
+])
+
+function compileToolPattern(pattern: string, ruleIndex: number): RegExp | null {
   if (pattern.startsWith('re:')) {
-    const regex = new RegExp(pattern.slice(3))
-    return regex.test(toolName)
+    const source = pattern.slice(3)
+    try {
+      return new RegExp(source)
+    } catch (error) {
+      throw new Error(
+        `Invalid regex in policy.rules[${ruleIndex}].match ('${pattern}'): ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
   }
   if (!pattern.includes('*') && !pattern.includes('?')) {
-    return pattern === toolName
+    return null
   }
   let source = '^'
   for (const ch of pattern) {
@@ -152,7 +182,175 @@ export function matchToolPattern(pattern: string, toolName: string): boolean {
     }
   }
   source += '$'
-  return new RegExp(source).test(toolName)
+  return new RegExp(source)
+}
+
+function assertPositiveNumber(
+  value: unknown,
+  field: string,
+  requireInteger = false,
+): void {
+  if (value === undefined) return
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    throw new Error(`Invalid policy.${field}: expected a positive number.`)
+  }
+  if (requireInteger && !Number.isInteger(value)) {
+    throw new Error(`Invalid policy.${field}: expected a positive integer.`)
+  }
+}
+
+export function validateAndCompilePolicy(raw: unknown): CompiledMcpGatewayPolicy {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Invalid gateway policy: expected a JSON object.')
+  }
+  const obj = raw as Record<string, unknown>
+
+  assertPositiveNumber(obj.ttlMs, 'ttlMs')
+  assertPositiveNumber(obj.maxRehearsalAttempts, 'maxRehearsalAttempts', true)
+  assertPositiveNumber(obj.commandTimeoutMs, 'commandTimeoutMs')
+  assertPositiveNumber(obj.maxAutoDeleteFiles, 'maxAutoDeleteFiles', true)
+  assertPositiveNumber(obj.minLinesForShrinkage, 'minLinesForShrinkage', true)
+
+  if (obj.shrinkageThreshold !== undefined) {
+    if (
+      typeof obj.shrinkageThreshold !== 'number' ||
+      !Number.isFinite(obj.shrinkageThreshold) ||
+      obj.shrinkageThreshold <= 0 ||
+      obj.shrinkageThreshold > 1
+    ) {
+      throw new Error('Invalid policy.shrinkageThreshold: expected a number in (0, 1].')
+    }
+  }
+
+  if (
+    obj.defaultMutatingVerdict !== undefined &&
+    (typeof obj.defaultMutatingVerdict !== 'string' ||
+      !VALID_VERDICTS.has(obj.defaultMutatingVerdict))
+  ) {
+    throw new Error(
+      "Invalid policy.defaultMutatingVerdict: expected 'SELF_COMMITTABLE' or 'NEEDS_HUMAN_COUNTERSIGN'.",
+    )
+  }
+
+  if (obj.workspaceRoot !== undefined && typeof obj.workspaceRoot !== 'string') {
+    throw new Error('Invalid policy.workspaceRoot: expected a string.')
+  }
+
+  const compiledRules: CompiledMcpToolRule[] = []
+  if (obj.rules !== undefined) {
+    if (!Array.isArray(obj.rules)) {
+      throw new Error('Invalid policy.rules: expected an array.')
+    }
+    for (let i = 0; i < obj.rules.length; i += 1) {
+      const entry = obj.rules[i]
+      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw new Error(`Invalid policy.rules[${i}]: expected an object.`)
+      }
+      const rule = entry as Record<string, unknown>
+      if (typeof rule.match !== 'string' || rule.match.trim().length === 0) {
+        throw new Error(`Invalid policy.rules[${i}].match: expected a non-empty string.`)
+      }
+      if (typeof rule.mode !== 'string' || !VALID_MODES.has(rule.mode)) {
+        throw new Error(
+          `Invalid policy.rules[${i}].mode: expected 'bypass', 'hard-block', or 'rehearse'.`,
+        )
+      }
+      if (
+        rule.verdict !== undefined &&
+        (typeof rule.verdict !== 'string' || !VALID_VERDICTS.has(rule.verdict))
+      ) {
+        throw new Error(
+          `Invalid policy.rules[${i}].verdict: expected 'SELF_COMMITTABLE' or 'NEEDS_HUMAN_COUNTERSIGN'.`,
+        )
+      }
+      if (
+        rule.severity !== undefined &&
+        (typeof rule.severity !== 'string' || !VALID_SEVERITIES.has(rule.severity))
+      ) {
+        throw new Error(
+          `Invalid policy.rules[${i}].severity: expected 'LOW', 'MEDIUM', 'HIGH', or 'CRITICAL'.`,
+        )
+      }
+      if (rule.strategy !== undefined) {
+        if (
+          rule.strategy === null ||
+          typeof rule.strategy !== 'object' ||
+          Array.isArray(rule.strategy)
+        ) {
+          throw new Error(`Invalid policy.rules[${i}].strategy: expected an object.`)
+        }
+        const strat = rule.strategy as Record<string, unknown>
+        if (typeof strat.kind !== 'string' || !VALID_STRATEGY_KINDS.has(strat.kind)) {
+          throw new Error(`Invalid policy.rules[${i}].strategy.kind: unsupported strategy.`)
+        }
+        if (
+          strat.kind === 'preflight-tool' &&
+          (typeof strat.toolName !== 'string' || strat.toolName.trim().length === 0)
+        ) {
+          throw new Error(
+            `Invalid policy.rules[${i}].strategy.toolName: expected a non-empty string.`,
+          )
+        }
+      }
+
+      const compiledHardBlockPatterns: CompiledHardBlockPattern[] = []
+      if (rule.hardBlockPatterns !== undefined) {
+        if (!Array.isArray(rule.hardBlockPatterns)) {
+          throw new Error(
+            `Invalid policy.rules[${i}].hardBlockPatterns: expected an array.`,
+          )
+        }
+        for (let j = 0; j < rule.hardBlockPatterns.length; j += 1) {
+          const hp = rule.hardBlockPatterns[j]
+          if (hp === null || typeof hp !== 'object' || Array.isArray(hp)) {
+            throw new Error(
+              `Invalid policy.rules[${i}].hardBlockPatterns[${j}]: expected an object.`,
+            )
+          }
+          const hpObj = hp as Record<string, unknown>
+          if (typeof hpObj.pattern !== 'string' || hpObj.pattern.length === 0) {
+            throw new Error(
+              `Invalid policy.rules[${i}].hardBlockPatterns[${j}].pattern: expected a non-empty string.`,
+            )
+          }
+          if (typeof hpObj.reason !== 'string' || hpObj.reason.length === 0) {
+            throw new Error(
+              `Invalid policy.rules[${i}].hardBlockPatterns[${j}].reason: expected a non-empty string.`,
+            )
+          }
+          const flags = hpObj.flags === undefined ? 'i' : String(hpObj.flags)
+          let compiledRegex: RegExp
+          try {
+            compiledRegex = new RegExp(hpObj.pattern, flags)
+          } catch (error) {
+            throw new Error(
+              `Invalid regex in policy.rules[${i}].hardBlockPatterns[${j}]: ${error instanceof Error ? error.message : String(error)}`,
+            )
+          }
+          compiledHardBlockPatterns.push({
+            ...(hpObj as unknown as HardBlockPattern),
+            compiledRegex,
+          })
+        }
+      }
+
+      compiledRules.push({
+        ...(rule as unknown as McpToolRule),
+        compiledMatch: compileToolPattern(rule.match, i),
+        compiledHardBlockPatterns,
+      })
+    }
+  }
+
+  return {
+    ...(obj as McpGatewayPolicyConfig),
+    compiledRules,
+  }
+}
+
+export function matchToolPattern(pattern: string, toolName: string): boolean {
+  const compiled = compileToolPattern(pattern, 0)
+  return compiled === null ? pattern === toolName : compiled.test(toolName)
 }
 
 function collectStringValues(
@@ -181,18 +379,32 @@ function collectStringValues(
 function checkHardBlockPatterns(
   args: Record<string, unknown>,
   customPatterns: readonly HardBlockPattern[] = [],
+  compiledPatterns?: readonly CompiledHardBlockPattern[],
 ): string | null {
   const strings: Array<{ path: string; text: string }> = []
   collectStringValues(args, '', strings)
 
-  for (const custom of customPatterns) {
-    const regex = new RegExp(custom.pattern, custom.flags ?? 'i')
-    for (const entry of strings) {
-      if (custom.argPath && entry.path !== custom.argPath) {
-        continue
+  if (compiledPatterns) {
+    for (const custom of compiledPatterns) {
+      for (const entry of strings) {
+        if (custom.argPath && entry.path !== custom.argPath) {
+          continue
+        }
+        if (custom.compiledRegex.test(entry.text)) {
+          return custom.reason
+        }
       }
-      if (regex.test(entry.text)) {
-        return custom.reason
+    }
+  } else {
+    for (const custom of customPatterns) {
+      const regex = new RegExp(custom.pattern, custom.flags ?? 'i')
+      for (const entry of strings) {
+        if (custom.argPath && entry.path !== custom.argPath) {
+          continue
+        }
+        if (regex.test(entry.text)) {
+          return custom.reason
+        }
       }
     }
   }
@@ -300,13 +512,24 @@ export function classifyMcpToolCall(input: {
   args: Record<string, unknown>
   tool?: McpToolInfo
   upstreamTools: ReadonlyMap<string, McpToolInfo>
-  policy: McpGatewayPolicyConfig
+  policy: McpGatewayPolicyConfig | CompiledMcpGatewayPolicy
 }): ClassifiedMcpCall {
   const { toolName, args, tool, upstreamTools, policy } = input
 
-  // 1. Explicit rules take highest precedence.
-  for (const rule of policy.rules ?? []) {
-    if (!matchToolPattern(rule.match, toolName)) {
+  // 1. Explicit rules take highest precedence (use pre-compiled regexes when available).
+  const compiledPolicy =
+    'compiledRules' in policy ? policy : undefined
+  const rules: readonly (McpToolRule | CompiledMcpToolRule)[] =
+    compiledPolicy ? compiledPolicy.compiledRules : (policy.rules ?? [])
+
+  for (const rule of rules) {
+    const matches =
+      'compiledMatch' in rule
+        ? rule.compiledMatch === null
+          ? rule.match === toolName
+          : rule.compiledMatch.test(toolName)
+        : matchToolPattern(rule.match, toolName)
+    if (!matches) {
       continue
     }
     if (rule.mode === 'bypass') {
@@ -318,7 +541,11 @@ export function classifyMcpToolCall(input: {
         reason: rule.reason ?? `Tool '${toolName}' is hard-blocked by gateway policy.`,
       }
     }
-    const blockReason = checkHardBlockPatterns(args, rule.hardBlockPatterns)
+    const blockReason = checkHardBlockPatterns(
+      args,
+      rule.hardBlockPatterns,
+      'compiledHardBlockPatterns' in rule ? rule.compiledHardBlockPatterns : undefined,
+    )
     if (blockReason) {
       return { mode: 'hard-block', reason: blockReason }
     }

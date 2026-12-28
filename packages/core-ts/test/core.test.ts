@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
 import {
   canonicalJson,
@@ -14,6 +15,46 @@ describe('canonicalJson & Merkle root', () => {
   it('produces identical output regardless of object key order', () => {
     expect(canonicalJson({ b: 1, a: [2, { d: true, c: null }] })).toBe(
       canonicalJson({ a: [2, { c: null, d: true }], b: 1 }),
+    )
+  })
+
+  it('matches Kotlin golden canonicalJson, Merkle root, HMAC, and boundary double vector', () => {
+    const sessionId = 'sess-parity-1'
+    const toolName = 'jdbc_execute'
+    const lockedArgs = {
+      z: [1, true, null, { b: 'hi', a: 2.5 }],
+      a: 'text\n"quoted"',
+    }
+    const entries = [
+      { target: 'orders:2', fingerprint: 'sha256:bbbb' },
+      { target: 'orders:1', fingerprint: 'sha256:aaaa' },
+      { target: 'orders:3', fingerprint: 'sha256:cccc' },
+    ]
+    const expiresAt = 1798344300000
+    const secret = Buffer.from('0123456789abcdef0123456789abcdef', 'utf8')
+
+    const expectedCanon = '{"a":"text\\n\\"quoted\\"","z":[1,true,null,{"a":2.5,"b":"hi"}]}'
+    const expectedMerkle = '71b3002b97838cd1a16ba183ac4c222705f4f24dcaa0ef42894f2e272834381b'
+    const expectedSig = '544c2301c48238c13b8a547fc812df5d9de9561888921a7dbd04d28a4e29000a'
+
+    expect(canonicalJson(lockedArgs)).toBe(expectedCanon)
+    expect(computeFingerprintMerkleRoot(entries)).toBe(expectedMerkle)
+
+    const payload = [sessionId, toolName, expectedCanon, expectedMerkle, String(expiresAt)].join('|')
+    const actualSig = createHmac('sha256', secret).update(payload).digest('hex')
+    expect(actualSig).toBe(expectedSig)
+
+    // Boundary numbers matching Kotlin CanonicalJson.formatJsNumber.
+    expect(canonicalJson({
+      bigSci: 1e21,
+      bigPlain: 1e20,
+      smallPlain: 1e-4,
+      smallSix: 1e-6,
+      smallSci: 1e-7,
+      negZero: -0.0,
+      pow63: 9223372036854775808.0,
+    })).toBe(
+      '{"bigPlain":100000000000000000000,"bigSci":1e+21,"negZero":0,"pow63":9223372036854776000,"smallPlain":0.0001,"smallSci":1e-7,"smallSix":0.000001}',
     )
   })
 
@@ -124,6 +165,37 @@ describe('PlanVault', () => {
     } catch (err) {
       expect((err as DryCommitError).code).toBe(DryCommitErrorCode.TOKEN_NOT_FOUND_OR_EXPIRED)
     }
+    vault.dispose()
+  })
+
+  it('protects COMMITTING records from quota eviction and pruneExpired and skips onExpire for CONSUMED', () => {
+    let now = 1_000_000
+    const expiredTokens: string[] = []
+    const vault = new PlanVault({
+      cleanupIntervalMs: 0,
+      defaultTtlMs: 1000,
+      maxActivePerSession: 2,
+      now: () => now,
+      onExpire: (record) => expiredTokens.push(record.planToken),
+    })
+
+    const committing = vault.seal(baseInput)
+    vault.beginCommit(committing.planToken, 'sess-1')
+
+    const second = vault.seal(baseInput)
+    // Exceeding quota must evict `second`, NOT `committing`.
+    const third = vault.seal(baseInput)
+    expect(expiredTokens).toEqual([second.planToken])
+
+    // pruneExpired must skip COMMITTING record and evict only expired STAGED `third`.
+    now += 2000
+    expect(vault.pruneExpired()).toBe(1)
+    expect(expiredTokens).toEqual([second.planToken, third.planToken])
+
+    // Marking committing as CONSUMED and pruning must NOT invoke onExpire.
+    vault.completeCommit(committing.planToken)
+    expect(vault.pruneExpired()).toBe(1)
+    expect(expiredTokens).toEqual([second.planToken, third.planToken])
     vault.dispose()
   })
 })

@@ -109,10 +109,13 @@ dsh plugin --profile web add "file:/absolute/path/to/drycommit/packages/dsh-plug
 dsh --profile web --dump-config | grep -C 3 drycommit
 
 # Wrap any stdio MCP server with two-phase rehearsal and live web countersign console
+# (pass --console-token or DRYCOMMIT_CONSOLE_TOKEN when binding --console-host to a non-loopback address)
 pnpm --filter @drycommit/mcp-gateway exec drycommit-mcp-gateway \
   --console-port 4318 \
   -- node /path/to/upstream-mcp-server.js
 ```
+
+> **Platform Support (`BashCowDriver`)**: macOS uses APFS `COPYFILE_FICLONE` + `sandbox-exec` write/network isolation. Linux uses bubblewrap (`bwrap`) when installed; without `bwrap`, `BashCowDriver` degrades to blocking out-of-workspace write patterns, skipping dependency symlinks, and forcing `NEEDS_HUMAN_COUNTERSIGN`. Windows is currently unsupported for `BashCowDriver` shadow execution (hard-blocked explicitly).
 
 ### React Countersign UI (`@drycommit/console-ui`)
 

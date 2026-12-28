@@ -2,6 +2,7 @@ package dev.drycommit.core
 
 import java.math.BigDecimal
 import java.math.BigInteger
+import kotlin.math.abs
 
 /**
  * Dependency-free canonical JSON serializer and recursive-descent parser.
@@ -45,17 +46,7 @@ object CanonicalJson {
             is Boolean -> sb.append(if (value) "true" else "false")
             is String -> appendString(value, sb)
             is Int, is Long, is Short, is Byte, is BigInteger -> sb.append(value.toString())
-            is Double -> {
-                if (!value.isFinite()) {
-                    sb.append("null")
-                } else if (value == 0.0) {
-                    sb.append("0")
-                } else if (value % 1.0 == 0.0 && value >= Long.MIN_VALUE.toDouble() && value <= Long.MAX_VALUE.toDouble()) {
-                    sb.append(value.toLong().toString())
-                } else {
-                    sb.append(value.toString())
-                }
-            }
+            is Double -> sb.append(formatJsNumber(value))
             is Float -> {
                 val d = value.toDouble()
                 if (!d.isFinite()) sb.append("null") else appendValue(d, sb)
@@ -105,6 +96,58 @@ object CanonicalJson {
             }
             else -> appendString(value.toString(), sb)
         }
+    }
+
+    /**
+     * Formats an IEEE 754 Double using ECMA-262 Number::toString rules (matching JS JSON.stringify),
+     * including scientific-notation thresholds (`1e-7`, `1e+21`), `-0.0` -> `"0"`, and `2^63`.
+     */
+    private fun formatJsNumber(value: Double): String {
+        if (!value.isFinite()) return "null"
+        if (value == 0.0) return "0"
+
+        val negative = value < 0.0
+        val raw = abs(value).toString()
+        val expIdx = raw.indexOfAny(charArrayOf('E', 'e'))
+        val mantissa = if (expIdx >= 0) raw.substring(0, expIdx) else raw
+        val exp = if (expIdx >= 0) raw.substring(expIdx + 1).toInt() else 0
+
+        val dotIdx = mantissa.indexOf('.')
+        val rawDigits = if (dotIdx >= 0) {
+            mantissa.substring(0, dotIdx) + mantissa.substring(dotIdx + 1)
+        } else {
+            mantissa
+        }
+        var decPos = (if (dotIdx >= 0) dotIdx else mantissa.length) + exp
+
+        var start = 0
+        while (start < rawDigits.length && rawDigits[start] == '0') {
+            start++
+            decPos--
+        }
+        var end = rawDigits.length
+        while (end > start && rawDigits[end - 1] == '0') {
+            end--
+        }
+        val digits = rawDigits.substring(start, end)
+        val k = digits.length
+        val n = decPos
+
+        val formatted = when {
+            k <= n && n <= 21 -> digits + "0".repeat(n - k)
+            n in 1 until k -> "${digits.substring(0, n)}.${digits.substring(n)}"
+            n in -5..0 -> "0.${"0".repeat(-n)}$digits"
+            else -> {
+                val e = n - 1
+                val sign = if (e >= 0) "+" else ""
+                if (k == 1) {
+                    "${digits}e$sign$e"
+                } else {
+                    "${digits[0]}.${digits.substring(1)}e$sign$e"
+                }
+            }
+        }
+        return if (negative) "-$formatted" else formatted
     }
 
     private fun appendString(str: String, sb: StringBuilder) {

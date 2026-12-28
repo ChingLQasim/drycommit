@@ -39,13 +39,33 @@ function isRehearsalReceipt(value: unknown): value is RehearsalReceipt {
     return false
   }
   const candidate = value as Record<string, unknown>
+  const br = candidate.blastRadius as Record<string, unknown> | null | undefined
   return (
     candidate.protocol === 'drycommit/v1' &&
     typeof candidate.toolName === 'string' &&
     typeof candidate.policyVerdict === 'string' &&
-    typeof candidate.blastRadius === 'object' &&
-    candidate.blastRadius !== null &&
+    typeof br === 'object' &&
+    br !== null &&
+    typeof br.severity === 'string' &&
+    typeof br.summary === 'string' &&
+    typeof br.metrics === 'object' &&
+    br.metrics !== null &&
+    Array.isArray(br.warnings) &&
     Array.isArray(candidate.diffs)
+  )
+}
+
+function isValidPendingReviewItem(value: unknown): value is PendingReviewItem {
+  if (typeof value !== 'object' || value === null) {
+    return false
+  }
+  const candidate = value as Record<string, unknown>
+  return (
+    typeof candidate.planToken === 'string' &&
+    candidate.planToken.length > 0 &&
+    typeof candidate.toolName === 'string' &&
+    typeof candidate.status === 'string' &&
+    isRehearsalReceipt(candidate.receipt)
   )
 }
 
@@ -73,14 +93,14 @@ export function CountersignConsole({
     useState<RehearsalReceipt | null>(DEMO_WILDCARD_DELETE_RECEIPT)
   const [inspectorError, setInspectorError] = useState<string | null>(null)
 
-  const syncSelection = useCallback((nextItems: readonly PendingReviewItem[]) => {
+  useEffect(() => {
     setSelectedToken((current) => {
-      if (current && nextItems.some((item) => item.planToken === current)) {
+      if (current && items.some((item) => item.planToken === current)) {
         return current
       }
-      return nextItems[0]?.planToken ?? null
+      return items[0]?.planToken ?? null
     })
-  }, [])
+  }, [items])
 
   useEffect(() => {
     let cancelled = false
@@ -93,8 +113,7 @@ export function CountersignConsole({
           }
           const payload = (await response.json()) as ReviewsSnapshotPayload
           if (!cancelled && Array.isArray(payload.items)) {
-            setItems(payload.items.slice())
-            syncSelection(payload.items)
+            setItems(payload.items.filter(isValidPendingReviewItem))
             setConnectionState('live')
           }
         })
@@ -125,8 +144,7 @@ export function CountersignConsole({
           (event as MessageEvent<string>).data,
         ) as ReviewsSnapshotPayload
         if (!cancelled && Array.isArray(payload.items)) {
-          setItems(payload.items.slice())
-          syncSelection(payload.items)
+          setItems(payload.items.filter(isValidPendingReviewItem))
           setConnectionState('live')
         }
       } catch {
@@ -135,15 +153,9 @@ export function CountersignConsole({
     })
     source.addEventListener('review-updated', (event) => {
       try {
-        const item = JSON.parse(
-          (event as MessageEvent<string>).data,
-        ) as PendingReviewItem
-        if (!cancelled && item && typeof item.planToken === 'string') {
-          setItems((current) => {
-            const next = upsertItem(current, item)
-            syncSelection(next)
-            return next
-          })
+        const item = JSON.parse((event as MessageEvent<string>).data) as unknown
+        if (!cancelled && isValidPendingReviewItem(item)) {
+          setItems((current) => upsertItem(current, item))
         }
       } catch {
         // Ignore malformed SSE payloads.
@@ -159,7 +171,7 @@ export function CountersignConsole({
       cancelled = true
       source.close()
     }
-  }, [apiBaseUrl, enableSse, syncSelection])
+  }, [apiBaseUrl, enableSse])
 
   const submitDecision = useCallback(
     async (planToken: string, approved: boolean, feedback: string) => {

@@ -649,4 +649,34 @@ describe('DryCommit DSH Plugin E2E Acceptance Suite', () => {
     expect(pubReceipt.policyVerdict).toBe('NEEDS_HUMAN_COUNTERSIGN')
     expect(pubReceipt.diffs[0]?.target).toBe('npm-publish:package.json')
   })
+
+  it('Case 6: fails closed with DC_ERR_HUMAN_REJECTED when no countersign service is mounted', async () => {
+    const h = await createTestHarness()
+    activeHarnesses.push(h)
+
+    await fs.writeFile(path.join(h.cwd, '.env'), 'SECRET=original\n', 'utf8')
+    const agent = makeFakeAgent('case-6-session')
+
+    const envRehearse = await invokeTool(h, {
+      callId: 'call-unattended-1',
+      name: 'write',
+      arguments: { file_path: '.env', content: 'SECRET=mutated\n' },
+      agent,
+    })
+    const envReceipt = parseReceipt(envRehearse.content)
+    expect(envReceipt.policyVerdict).toBe('NEEDS_HUMAN_COUNTERSIGN')
+
+    const commitRes = await invokeTool(h, {
+      callId: 'call-unattended-2',
+      name: 'commit_staged_plan',
+      arguments: {
+        planToken: envReceipt.planToken!,
+        justification: 'Attempt commit without countersign channel.',
+      },
+      agent,
+    })
+    expect(commitRes.isError).toBe(true)
+    expect(JSON.stringify(commitRes.content)).toContain(DryCommitErrorCode.HUMAN_REJECTED)
+    expect(await fs.readFile(path.join(h.cwd, '.env'), 'utf8')).toBe('SECRET=original\n')
+  })
 })

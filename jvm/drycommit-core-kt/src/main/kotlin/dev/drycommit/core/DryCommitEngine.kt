@@ -49,12 +49,28 @@ sealed interface CountersignDecision {
     data class Rejected(val feedback: String? = null) : CountersignDecision
 }
 
+fun interface BlockingCountersignHandler {
+    fun decide(
+        record: SealedPlanRecord<*>,
+        justification: String,
+        context: ExecutionContext,
+    ): CountersignDecision
+}
+
 fun interface HumanCountersignBroker {
     suspend fun requestApproval(
         record: SealedPlanRecord<*>,
         justification: String,
         context: ExecutionContext,
     ): CountersignDecision
+
+    companion object {
+        @JvmStatic
+        fun blocking(handler: BlockingCountersignHandler): HumanCountersignBroker =
+            HumanCountersignBroker { record, justification, context ->
+                handler.decide(record, justification, context)
+            }
+    }
 }
 
 private class StagedEnvelope(
@@ -198,12 +214,23 @@ class DryCommitEngine @JvmOverloads constructor(
     ): CommitReceipt {
         val record = vault.beginCommit(input.planToken, context.sessionId)
         val envelope = record.artifact
+        var commitStarted = false
         try {
             // Invariant 2: verify pre-state BEFORE asking a human to review.
             envelope.driver.verifyPreState(envelope.payload)
 
-            if (record.policyVerdict == PolicyVerdict.NEEDS_HUMAN_COUNTERSIGN && countersignBroker != null) {
-                when (val decision = countersignBroker.requestApproval(record, input.justification, context)) {
+            if (record.policyVerdict == PolicyVerdict.NEEDS_HUMAN_COUNTERSIGN) {
+                val broker = countersignBroker
+                    ?: run {
+                        vault.invalidate(record.planToken)
+                        envelope.driver.discard(envelope.payload)
+                        throw DryCommitException(
+                            DryCommitErrorCode.DC_ERR_HUMAN_REJECTED,
+                            "No HumanCountersignBroker is configured; refusing to auto-commit NEEDS_HUMAN_COUNTERSIGN plan '${record.planToken}'.",
+                            mapOf("planToken" to record.planToken),
+                        )
+                    }
+                when (val decision = broker.requestApproval(record, input.justification, context)) {
                     is CountersignDecision.Approved -> Unit
                     is CountersignDecision.Rejected -> {
                         vault.invalidate(record.planToken)
@@ -219,6 +246,7 @@ class DryCommitEngine @JvmOverloads constructor(
             }
 
             // Driver.commit() MUST re-verify fingerprints immediately before mutating state.
+            commitStarted = true
             val output = envelope.driver.commit(envelope.payload)
             vault.completeCommit(record.planToken)
             circuitBreaker.recordCleanProgress(context.sessionId)
@@ -233,10 +261,19 @@ class DryCommitEngine @JvmOverloads constructor(
             if (ex.code == DryCommitErrorCode.DC_ERR_STATE_DRIFT_CONFLICT) {
                 vault.invalidate(record.planToken)
                 envelope.driver.discard(envelope.payload)
+            } else if (commitStarted) {
+                // Side effects may already have been partially or fully applied; never allow replay.
+                vault.invalidate(record.planToken)
+                envelope.driver.discard(envelope.payload)
             }
             throw ex
         } catch (ex: Throwable) {
-            vault.abortCommitToStaged(record.planToken)
+            if (commitStarted) {
+                vault.invalidate(record.planToken)
+                envelope.driver.discard(envelope.payload)
+            } else {
+                vault.abortCommitToStaged(record.planToken)
+            }
             throw ex
         }
     }

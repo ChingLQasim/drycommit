@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from 'node:crypto'
 import { readFile, stat } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
@@ -24,6 +25,19 @@ export interface ReviewHttpServerOptions {
   readonly host?: string
   readonly port?: number
   readonly webDistDir?: string
+  readonly authToken?: string
+}
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
+
+function isLoopbackHost(host: string): boolean {
+  return LOOPBACK_HOSTS.has(host.toLowerCase())
+}
+
+function tokenEquals(expected: string, actual: string): boolean {
+  const hashA = createHash('sha256').update(expected).digest()
+  const hashB = createHash('sha256').update(actual).digest()
+  return timingSafeEqual(hashA, hashB)
 }
 
 function resolveDefaultWebDistDir(): string | undefined {
@@ -85,6 +99,7 @@ export class ReviewHttpServer {
   private readonly host: string
   private readonly requestedPort: number
   private readonly webDistDir?: string
+  private readonly authToken?: string
   private server?: Server
   private activeSseClients = new Set<ServerResponse>()
   private unsubscribe?: () => void
@@ -96,6 +111,7 @@ export class ReviewHttpServer {
     this.host = options.host ?? '127.0.0.1'
     this.requestedPort = options.port ?? 0
     this.webDistDir = options.webDistDir ?? resolveDefaultWebDistDir()
+    this.authToken = options.authToken?.trim() || undefined
   }
 
   public get url(): string {
@@ -110,6 +126,11 @@ export class ReviewHttpServer {
     if (this.server) {
       return this.url
     }
+    if (!isLoopbackHost(this.host) && !this.authToken) {
+      throw new Error(
+        `Refusing to bind review HTTP server to non-loopback host '${this.host}' without authToken (--console-token / DRYCOMMIT_CONSOLE_TOKEN).`,
+      )
+    }
 
     const server = createServer((req, res) => {
       void this.handleRequest(req, res)
@@ -120,8 +141,16 @@ export class ReviewHttpServer {
     })
 
     this.keepaliveTimer = setInterval(() => {
-      for (const client of this.activeSseClients) {
-        client.write(': keepalive\n\n')
+      for (const client of [...this.activeSseClients]) {
+        if (client.writableEnded || client.destroyed) {
+          this.activeSseClients.delete(client)
+          continue
+        }
+        try {
+          client.write(': keepalive\n\n')
+        } catch {
+          this.dropSseClient(client)
+        }
       }
     }, 15_000)
     this.keepaliveTimer.unref()
@@ -187,6 +216,11 @@ export class ReviewHttpServer {
         return
       }
 
+      if (pathname.startsWith('/api/') && !this.isAuthorized(req, parsedUrl)) {
+        sendJson(res, 401, { error: 'Unauthorized: valid Bearer token required.' })
+        return
+      }
+
       if (method === 'GET' && pathname === '/api/reviews') {
         sendJson(res, 200, { items: this.broker.listReviews() })
         return
@@ -199,12 +233,17 @@ export class ReviewHttpServer {
           Connection: 'keep-alive',
         })
         this.activeSseClients.add(res)
+        const cleanup = () => {
+          this.activeSseClients.delete(res)
+        }
+        req.on('close', cleanup)
+        res.on('close', cleanup)
+        res.on('error', () => {
+          this.dropSseClient(res)
+        })
         this.writeSse(res, {
           type: 'snapshot',
           items: this.broker.listReviews(),
-        })
-        req.on('close', () => {
-          this.activeSseClients.delete(res)
         })
         return
       }
@@ -316,17 +355,52 @@ export class ReviewHttpServer {
     }
   }
 
+  private isAuthorized(req: IncomingMessage, parsedUrl: URL): boolean {
+    if (!this.authToken) {
+      return true
+    }
+    const authHeader = req.headers.authorization
+    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+      const provided = authHeader.slice('Bearer '.length).trim()
+      if (provided.length > 0 && tokenEquals(this.authToken, provided)) {
+        return true
+      }
+    }
+    if (parsedUrl.pathname === '/api/events') {
+      const queryToken = parsedUrl.searchParams.get('token')
+      if (queryToken && tokenEquals(this.authToken, queryToken)) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private dropSseClient(res: ServerResponse): void {
+    this.activeSseClients.delete(res)
+    if (!res.destroyed) {
+      res.destroy()
+    }
+  }
+
   private broadcastEvent(event: ReviewEvent): void {
-    for (const client of this.activeSseClients) {
+    for (const client of [...this.activeSseClients]) {
       this.writeSse(client, event)
     }
   }
 
   private writeSse(res: ServerResponse, event: ReviewEvent): void {
-    if (event.type === 'snapshot') {
-      res.write(`event: snapshot\ndata: ${JSON.stringify({ items: event.items })}\n\n`)
-    } else {
-      res.write(`event: review-updated\ndata: ${JSON.stringify(event.item)}\n\n`)
+    if (res.writableEnded || res.destroyed) {
+      this.activeSseClients.delete(res)
+      return
+    }
+    try {
+      if (event.type === 'snapshot') {
+        res.write(`event: snapshot\ndata: ${JSON.stringify({ items: event.items })}\n\n`)
+      } else {
+        res.write(`event: review-updated\ndata: ${JSON.stringify(event.item)}\n\n`)
+      }
+    } catch {
+      this.dropSseClient(res)
     }
   }
 }

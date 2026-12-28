@@ -189,6 +189,9 @@ class PlanVault<TArtifact>(
         val now = clock.millis()
         var removed = 0
         for ((token, record) in records.entries) {
+            if (record.state == PlanRecordState.COMMITTING) {
+                continue
+            }
             if (now > record.expiresAtEpochMs) {
                 evictRecord(token)
                 removed++
@@ -236,8 +239,19 @@ class PlanVault<TArtifact>(
         val toEvict = mutableListOf<String>()
         synchronized(queue) {
             queue.addLast(token)
-            while (queue.size > maxActivePerSession) {
-                toEvict.add(queue.removeFirst())
+            val excess = queue.size - maxActivePerSession
+            if (excess > 0) {
+                val iter = queue.iterator()
+                var remaining = excess
+                while (iter.hasNext() && remaining > 0) {
+                    val candidate = iter.next()
+                    val rec = records[candidate]
+                    if (rec == null || rec.state != PlanRecordState.COMMITTING) {
+                        iter.remove()
+                        toEvict.add(candidate)
+                        remaining--
+                    }
+                }
             }
         }
         for (old in toEvict) {
@@ -255,6 +269,9 @@ class PlanVault<TArtifact>(
                     sessionTokens.remove(record.sessionId, queue)
                 }
             }
+        }
+        if (record.state == PlanRecordState.CONSUMED) {
+            return
         }
         try {
             onEvict?.invoke(record)

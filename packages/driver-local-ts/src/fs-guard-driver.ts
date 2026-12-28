@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { createReadStream } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import {
@@ -17,10 +18,22 @@ import {
 } from '@drycommit/core'
 import { findEmbeddedSecrets, isSensitivePath } from './classifier.js'
 
+const DEFAULT_MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024
+
+async function hashFileStreaming(absPath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = createHash('sha256')
+    const stream = createReadStream(absPath)
+    stream.on('data', (chunk) => hash.update(chunk))
+    stream.on('error', reject)
+    stream.on('end', () => resolve(hash.digest('hex')))
+  })
+}
+
 export interface FsGuardOptions {
   readonly shrinkageThreshold?: number
   readonly minLinesForShrinkage?: number
-  readonly secretTruncationThreshold?: number
+  readonly maxFileSizeBytes?: number
 }
 
 export interface FsGuardArtifact {
@@ -55,10 +68,12 @@ export type FsGuardResult = FsGuardRehearsalOutcome | FsGuardBypassOutcome
 export class FsGuardDriver {
   private readonly shrinkageThreshold: number
   private readonly minLinesForShrinkage: number
+  private readonly maxFileSizeBytes: number
 
   public constructor(options: FsGuardOptions = {}) {
     this.shrinkageThreshold = options.shrinkageThreshold ?? 0.35
     this.minLinesForShrinkage = options.minLinesForShrinkage ?? 30
+    this.maxFileSizeBytes = options.maxFileSizeBytes ?? DEFAULT_MAX_FILE_SIZE_BYTES
   }
 
   public async rehearse(input: {
@@ -77,14 +92,83 @@ export class FsGuardDriver {
     const displayTarget = this.toDisplayPath(input.workspaceRoot, targetPath)
 
     let beforeText: string | null = null
+    let existedBefore = false
     let preStateFingerprint: string = ABSENT_FINGERPRINT
+    let existingOversized = false
+    let existingSize = 0
     try {
-      const buf = await fs.readFile(targetPath)
-      beforeText = buf.toString('utf8')
-      preStateFingerprint = formatSha256Fingerprint(buf)
+      const stat = await fs.stat(targetPath)
+      existedBefore = true
+      existingSize = stat.size
+      if (stat.size > this.maxFileSizeBytes) {
+        existingOversized = true
+        preStateFingerprint = `sha256:${await hashFileStreaming(targetPath)}`
+      } else {
+        const buf = await fs.readFile(targetPath)
+        beforeText = buf.toString('utf8')
+        preStateFingerprint = formatSha256Fingerprint(buf)
+      }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         return { intercepted: false, reason: 'Existing file could not be read for rehearsal.' }
+      }
+    }
+
+    if (existingOversized) {
+      if (input.toolName !== 'write' && input.toolName !== 'fs_write') {
+        return {
+          intercepted: false,
+          reason: `Existing file exceeds maxFileSizeBytes (${this.maxFileSizeBytes}); skipping in-memory edit rehearsal.`,
+        }
+      }
+      const nextContent = typeof input.args.content === 'string' ? input.args.content : null
+      if (nextContent === null) {
+        return { intercepted: false, reason: 'No replacement content provided.' }
+      }
+      const addedSecrets = findEmbeddedSecrets(nextContent)
+      const warnings = [
+        `HIGH: Replaces large file '${displayTarget}' (${existingSize} bytes; diff preview omitted due to size cap).`,
+      ]
+      let severity: BlastSeverity = 'HIGH'
+      if (addedSecrets.length > 0) {
+        warnings.push(
+          `CRITICAL: Detected potential hardcoded secret(s) in added content: ${addedSecrets.join(', ')}.`,
+        )
+        severity = 'CRITICAL'
+      }
+      return {
+        intercepted: true,
+        policyVerdict: 'NEEDS_HUMAN_COUNTERSIGN',
+        blastRadius: {
+          severity,
+          summary: `Overwrites large file '${displayTarget}' (${existingSize} -> ${Buffer.byteLength(nextContent, 'utf8')} bytes).`,
+          metrics: {
+            filesCreated: 0,
+            filesModified: 1,
+            filesDeleted: 0,
+            trackedDirtyFilesTouched: 0,
+            linesAdded: splitLines(nextContent).length,
+            linesRemoved: 0,
+          },
+          warnings,
+        },
+        diffs: [
+          {
+            target: displayTarget,
+            changeType: 'MODIFY',
+            preStateFingerprint,
+            preview: `(existing file ${existingSize} bytes exceeds maxFileSizeBytes ${this.maxFileSizeBytes}; preview omitted)`,
+          },
+        ],
+        preStateFingerprints: [{ target: displayTarget, fingerprint: preStateFingerprint }],
+        artifact: {
+          kind: 'fs',
+          targetPath,
+          displayTarget,
+          preStateFingerprint,
+          nextContent,
+          existedBefore,
+        },
       }
     }
 
@@ -213,8 +297,13 @@ export class FsGuardDriver {
   public async verifyPreState(artifact: FsGuardArtifact): Promise<void> {
     let currentFingerprint: string = ABSENT_FINGERPRINT
     try {
-      const buf = await fs.readFile(artifact.targetPath)
-      currentFingerprint = formatSha256Fingerprint(buf)
+      const stat = await fs.stat(artifact.targetPath)
+      if (stat.size > this.maxFileSizeBytes) {
+        currentFingerprint = `sha256:${await hashFileStreaming(artifact.targetPath)}`
+      } else {
+        const buf = await fs.readFile(artifact.targetPath)
+        currentFingerprint = formatSha256Fingerprint(buf)
+      }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         throw error

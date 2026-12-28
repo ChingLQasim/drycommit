@@ -6,6 +6,10 @@
 
 **Two-Phase Action Rehearsal & Blast-Radius Control Engine for AI Agents.**
 
+![DryCommit Live Rehearsal Demo](./packages/dsh-plugin/assets/drycommit-demo.gif)
+
+*Recorded with [Charmbracelet VHS](https://github.com/charmbracelet/vhs) against the live `@drycommit/core` and `@drycommit/driver-local` engines (`vhs demo/drycommit-demo.tape`).*
+
 DryCommit converts single-blind destructive agent tool calls (`bash`, `write`, `edit`, `str_replace_editor`, SQL DML, HTTP microservice mutations, Kubernetes applies/deletes, and release CLIs) into a safe two-phase protocol:
 
 > **Phase 1: Isolated Rehearsal (`REHEARSAL_ONLY_NOT_COMMITTED`)** → **Agent Self-Correction** → **Phase 2: Cryptographically Bound Commit (`commit_staged_plan`)**
@@ -102,7 +106,7 @@ pnpm typecheck
 pnpm test
 
 # Install prebuilt bundle from GitHub Releases
-dsh plugin --profile web add -w "https://github.com/ChingLQasim/drycommit/releases/download/v0.1.0/drycommit-dsh-plugin-0.1.0.tgz"
+dsh plugin --profile web add -w "https://github.com/ChingLQasim/drycommit/releases/download/v0.1.1/drycommit-dsh-plugin-0.1.1.tgz"
 
 # Or mount from a local checkout into a DeepSeek Harness profile
 dsh plugin --profile web add "file:/absolute/path/to/drycommit/packages/dsh-plugin"

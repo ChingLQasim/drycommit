@@ -1,6 +1,6 @@
 {
   "name": "@drycommit/console-ui",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "React BlastRadiusCard and human countersign review console for DryCommit",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {

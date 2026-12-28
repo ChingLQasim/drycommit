@@ -2,7 +2,7 @@
   "name": "drycommit",
   "private": true,
   "type": "module",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Two-Phase Action Rehearsal & Blast-Radius Control Engine for AI Agents",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {

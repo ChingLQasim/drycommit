@@ -1,6 +1,6 @@
 {
   "name": "@drycommit/dsh-plugin",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Two-Phase Action Rehearsal & Blast-Radius Control Engine for DeepSeek Harness",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {

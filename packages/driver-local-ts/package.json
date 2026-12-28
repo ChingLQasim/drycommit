@@ -1,6 +1,6 @@
 {
   "name": "@drycommit/driver-local",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Local rehearsal drivers (BashCowDriver, FsGuardDriver, CliDryRunDriver) for DryCommit",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",

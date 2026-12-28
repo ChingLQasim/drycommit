@@ -1,6 +1,6 @@
 {
   "name": "@drycommit/mcp-gateway",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-code MCP proxy wrapping arbitrary upstream MCP servers with DryCommit two-phase rehearsal and human countersign",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {

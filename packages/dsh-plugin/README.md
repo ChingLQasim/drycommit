@@ -4,6 +4,8 @@ Two-Phase Action Rehearsal & Blast-Radius Control Engine plugin bundle for DeepS
 
 Repository: https://github.com/ChingLQasim/drycommit
 
+![DryCommit Live Rehearsal Demo](./assets/drycommit-demo.gif)
+
 ## What It Does
 
 - Intercepts mutating `bash`, `write`, `edit`, and `str_replace_editor` calls and returns non-error `RehearsalReceipt` JSON (`isError: false`, `executionPhase: "REHEARSAL_ONLY_NOT_COMMITTED"`) instead of running mutations blindly.
@@ -17,7 +19,7 @@ Repository: https://github.com/ChingLQasim/drycommit
 Install the prebuilt bundle from GitHub Releases:
 
 ```bash
-dsh plugin --profile web add -w "https://github.com/ChingLQasim/drycommit/releases/download/v0.1.0/drycommit-dsh-plugin-0.1.0.tgz"
+dsh plugin --profile web add -w "https://github.com/ChingLQasim/drycommit/releases/download/v0.1.1/drycommit-dsh-plugin-0.1.1.tgz"
 ```
 
 Or mount from a local checkout during development:

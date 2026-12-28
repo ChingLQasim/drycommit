@@ -6,6 +6,10 @@
 
 **面向 AI Agent 的通用高危动作两阶段预演与爆炸半径控制引擎。**
 
+![DryCommit 预演自纠偏实录动画](./packages/dsh-plugin/assets/drycommit-demo.gif)
+
+*使用 [Charmbracelet VHS](https://github.com/charmbracelet/vhs) 直接录制真实 `@drycommit/core` 与 `@drycommit/driver-local` 引擎执行过程（复现命令：`vhs demo/drycommit-demo.tape`）。*
+
 DryCommit 将传统“一阶段单盲开火”的高危工具调用（`bash`、`write`、`edit`、`str_replace_editor`、SQL DML、HTTP 微服务变更、Kubernetes apply/delete 及外部发布 CLI）升级为安全的两阶段协议：
 
 > **Phase 1：隔离沙盘预演（`REHEARSAL_ONLY_NOT_COMMITTED`）** → **Agent 观察爆炸半径自我纠偏** → **Phase 2：加密凭证绑定提交（`commit_staged_plan`）**
@@ -102,7 +106,7 @@ pnpm typecheck
 pnpm test
 
 # 从 GitHub Release 一键安装预构建包
-dsh plugin --profile web add -w "https://github.com/ChingLQasim/drycommit/releases/download/v0.1.0/drycommit-dsh-plugin-0.1.0.tgz"
+dsh plugin --profile web add -w "https://github.com/ChingLQasim/drycommit/releases/download/v0.1.1/drycommit-dsh-plugin-0.1.1.tgz"
 
 # 或从本地源码挂载到 DeepSeek Harness Profile
 dsh plugin --profile web add "file:/absolute/path/to/drycommit/packages/dsh-plugin"

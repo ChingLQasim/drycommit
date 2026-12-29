@@ -678,6 +678,40 @@ body {
   font-size: 12px;
 }
 
+.dc-auth-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background: var(--dc-surface);
+  border: 1px solid rgba(240, 136, 62, 0.5);
+  border-radius: var(--dc-radius);
+  padding: 18px;
+}
+
+.dc-auth-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+
+.dc-input {
+  flex: 1;
+  min-width: 220px;
+  border-radius: var(--dc-radius-sm);
+  border: 1px solid var(--dc-border-strong);
+  background: var(--dc-surface-code);
+  color: var(--dc-text);
+  font-family: var(--dc-font-mono);
+  font-size: 13px;
+  padding: 8px 11px;
+}
+
+.dc-input:focus-visible {
+  outline: 2px solid var(--dc-accent);
+  outline-offset: 1px;
+}
+
 .dc-empty {
   border: 1px dashed var(--dc-border-strong);
   border-radius: var(--dc-radius);

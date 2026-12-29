@@ -53,22 +53,56 @@ describe('BashCowDriver hardening', () => {
       },
     })
 
-    // Out-of-workspace redirection must be hard-blocked before spawning.
-    const blocked = await driver.rehearse({
-      command: 'echo pwn > /tmp/should-not-exist-drycommit',
+    // Out-of-workspace redirections, mutating commands, and script interpreters must be hard-blocked before spawning.
+    const blockedCommands = [
+      'echo pwn > /tmp/should-not-exist-drycommit',
+      'dd of=/etc/drycommit-test if=/dev/zero count=1',
+      'python3 -c "open(\'/tmp/drycommit-py\',\'w\').write(\'x\')"',
+      'install -D note.txt /tmp/drycommit-install',
+      'echo pwn > "/tmp/drycommit-quoted"',
+      'F=/tmp/drycommit-var; echo hi > $F',
+      "sed -i '' 's/a/b/' /tmp/drycommit-sed",
+      'echo note.txt | xargs rm',
+    ]
+    for (const command of blockedCommands) {
+      const blocked = await driver.rehearse({ command, workspaceRoot: ws })
+      expect(blocked.policyVerdict, command).toBe('HARD_BLOCKED')
+      expect(blocked.artifact, command).toBeNull()
+    }
+
+    // requireWriteIsolation must fail closed even for workspace-local commands.
+    const strictDriver = new BashCowDriver({
+      requireWriteIsolation: true,
+      capabilitiesOverride: {
+        platform: 'linux',
+        canApfsClone: false,
+        canMacSandboxExec: false,
+        canLinuxBwrap: false,
+        canLinuxUnshare: false,
+        hasWriteIsolation: false,
+      },
+    })
+    const strictBlocked = await strictDriver.rehearse({
+      command: 'echo updated > note.txt',
       workspaceRoot: ws,
     })
-    expect(blocked.policyVerdict).toBe('HARD_BLOCKED')
-    expect(blocked.artifact).toBeNull()
+    expect(strictBlocked.policyVerdict).toBe('HARD_BLOCKED')
+    expect(strictBlocked.artifact).toBeNull()
+    expect(strictBlocked.blastRadius.summary).toContain('requireWriteIsolation')
 
-    // In-workspace write succeeds in degraded mode but warns and forces NEEDS_HUMAN_COUNTERSIGN.
+    // In-workspace write and harmless 2>/dev/null succeed in degraded mode but warn explicitly and force NEEDS_HUMAN_COUNTERSIGN.
     const degraded = await driver.rehearse({
-      command: 'echo updated > note.txt',
+      command: 'echo updated > note.txt 2>/dev/null',
       workspaceRoot: ws,
     })
     expect(degraded.policyVerdict).toBe('NEEDS_HUMAN_COUNTERSIGN')
     expect(degraded.blastRadius.severity).toBe('HIGH')
     expect(degraded.blastRadius.warnings.some((w) => w.includes('bwrap'))).toBe(true)
+    expect(
+      degraded.blastRadius.warnings.some((w) =>
+        w.includes('real host filesystem was not modified'),
+      ),
+    ).toBe(true)
     if (degraded.artifact) {
       await driver.cleanupArtifact(degraded.artifact)
     }

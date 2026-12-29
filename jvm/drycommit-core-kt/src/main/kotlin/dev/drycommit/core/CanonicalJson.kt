@@ -99,15 +99,22 @@ object CanonicalJson {
     }
 
     /**
-     * Formats an IEEE 754 Double using ECMA-262 Number::toString rules (matching JS JSON.stringify),
-     * including scientific-notation thresholds (`1e-7`, `1e+21`), `-0.0` -> `"0"`, and `2^63`.
+     * Formats an IEEE 754 Double to align with ECMA-262 Number::toString (JS JSON.stringify)
+     * for normal doubles, standard notation thresholds (`1e-7`, `1e+21`, `-0.0` -> `"0"`, `2^63`,
+     * `Double.MAX_VALUE`, `Double.MIN_NORMAL`), and explicit `Double.MIN_VALUE` normalization
+     * (`5e-324`). Exotic subnormal shortest-digit tie-breaking delegates to the host JVM's
+     * `Double.toString` and is not guaranteed to match JS byte-for-byte.
      */
     private fun formatJsNumber(value: Double): String {
         if (!value.isFinite()) return "null"
         if (value == 0.0) return "0"
 
         val negative = value < 0.0
-        val raw = abs(value).toString()
+        val magnitude = abs(value)
+        if (magnitude == Double.MIN_VALUE) {
+            return if (negative) "-5e-324" else "5e-324"
+        }
+        val raw = magnitude.toString()
         val expIdx = raw.indexOfAny(charArrayOf('E', 'e'))
         val mantissa = if (expIdx >= 0) raw.substring(0, expIdx) else raw
         val exp = if (expIdx >= 0) raw.substring(expIdx + 1).toInt() else 0

@@ -41,10 +41,18 @@ class CoreParityAndVaultTest {
             assertEquals(expectedSig, actualSig)
         }
 
-        // Boundary numbers must be byte-identical to JS JSON.stringify / packages/core-ts.
+        // Boundary numbers must align with JS JSON.stringify / packages/core-ts.
+        // Note: tiny subnormals beyond Double.MIN_VALUE (e.g., 2 * Double.MIN_VALUE, which formats
+        // as 9.9e-324 on JDK 19+ Schubfach vs 1e-323 in ECMA-262) intentionally delegate to
+        // Double.toString as documented in CanonicalJson KDoc and HANDOFF.md.
         val boundaryNumbers = linkedMapOf<String, Any?>(
             "bigSci" to 1e21,
             "bigPlain" to 1e20,
+            "maxSubnormal" to java.lang.Double.longBitsToDouble(0x000fffffffffffffL),
+            "maxValue" to Double.MAX_VALUE,
+            "minNormal" to java.lang.Double.MIN_NORMAL,
+            "minSubnormal" to Double.MIN_VALUE,
+            "negMinSubnormal" to -Double.MIN_VALUE,
             "smallPlain" to 1e-4,
             "smallSix" to 1e-6,
             "smallSci" to 1e-7,
@@ -52,7 +60,7 @@ class CoreParityAndVaultTest {
             "pow63" to 9223372036854775808.0,
         )
         assertEquals(
-            """{"bigPlain":100000000000000000000,"bigSci":1e+21,"negZero":0,"pow63":9223372036854776000,"smallPlain":0.0001,"smallSci":1e-7,"smallSix":0.000001}""",
+            """{"bigPlain":100000000000000000000,"bigSci":1e+21,"maxSubnormal":2.225073858507201e-308,"maxValue":1.7976931348623157e+308,"minNormal":2.2250738585072014e-308,"minSubnormal":5e-324,"negMinSubnormal":-5e-324,"negZero":0,"pow63":9223372036854776000,"smallPlain":0.0001,"smallSci":1e-7,"smallSix":0.000001}""",
             CanonicalJson.stringify(boundaryNumbers),
         )
     }

@@ -57,3 +57,13 @@ export interface ReviewDecisionResponse {
 export interface ReviewsSnapshotPayload {
   readonly items: readonly PendingReviewItem[]
 }
+
+export interface ReviewRemovedPayload {
+  readonly planToken: string
+}
+
+export interface SseTicketResponse {
+  readonly authRequired: boolean
+  readonly ticket?: string
+  readonly expiresAtEpochMs?: number
+}

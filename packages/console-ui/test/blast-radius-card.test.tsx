@@ -196,5 +196,135 @@ describe('@drycommit/console-ui', () => {
         DEMO_WILDCARD_DELETE_RECEIPT.planToken,
       )
     })
+
+    // review-removed event must remove ghost entries from the list.
+    dispatch('review-removed', { planToken: DEMO_WILDCARD_DELETE_RECEIPT.planToken })
+    await waitFor(() => {
+      expect(screen.getByText(/No staged plans yet/i)).toBeTruthy()
+    })
+  })
+
+  it('handles HTTP 401 auth prompt, exchanges Bearer token for SSE ticket, and sends auth on decisions [H1]', async () => {
+    window.sessionStorage.clear()
+    const createdSseUrls: string[] = []
+    class MockEventSource {
+      public constructor(url: string) {
+        createdSseUrls.push(url)
+      }
+      public addEventListener(_type: string, _cb: (ev: { data?: string }) => void) {}
+      public close() {}
+    }
+    vi.stubGlobal('EventSource', MockEventSource)
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const headers = new Headers(init?.headers)
+      const auth = headers.get('Authorization')
+      if (auth !== 'Bearer top-secret') {
+        return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 })
+      }
+      if (url.endsWith('/api/events/ticket') && init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            authRequired: true,
+            ticket: 'sse_one_time_123',
+            expiresAtEpochMs: Date.now() + 30_000,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (url.includes('/decision') && init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            planToken: DEMO_WILDCARD_DELETE_RECEIPT.planToken,
+            status: 'APPROVED',
+            decidedAtEpochMs: Date.now(),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      return new Response(JSON.stringify({ items: [DEMO_REVIEW_ITEMS[0]] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    render(<CountersignConsole apiBaseUrl="http://127.0.0.1:4318" enableSse />)
+
+    // Unauthenticated 401 must show auth panel and must NOT open EventSource.
+    await waitFor(() => {
+      expect(screen.getByTestId('auth-panel')).toBeTruthy()
+    })
+    expect(createdSseUrls).toEqual([])
+
+    fireEvent.change(screen.getByLabelText('Console auth token'), {
+      target: { value: 'top-secret' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Authenticate' }))
+
+    await waitFor(() => {
+      expect(screen.getByTestId('plan-token').textContent).toBe(
+        DEMO_WILDCARD_DELETE_RECEIPT.planToken,
+      )
+    })
+    expect(createdSseUrls).toEqual([
+      'http://127.0.0.1:4318/api/events?ticket=sse_one_time_123',
+    ])
+
+    fireEvent.click(screen.getByRole('button', { name: /Approve & Commit/i }))
+    await waitFor(() => {
+      expect(screen.getByTestId('review-status-badge').textContent).toBe('APPROVED')
+    })
+
+    const decisionCall = fetchMock.mock.calls.find(([url]) =>
+      String(url).includes('/decision'),
+    )
+    expect(decisionCall).toBeTruthy()
+    expect(new Headers(decisionCall?.[1]?.headers).get('Authorization')).toBe(
+      'Bearer top-secret',
+    )
+    window.sessionStorage.clear()
+  })
+
+  it('extracts #token fragment into sessionStorage and scrubs URL hash [H1]', async () => {
+    window.sessionStorage.clear()
+    const replaceSpy = vi.spyOn(window.history, 'replaceState')
+    window.location.hash = '#token=hash-secret-42'
+
+    class MockEventSource {
+      public constructor(_url: string) {}
+      public addEventListener(_type: string, _cb: (ev: { data?: string }) => void) {}
+      public close() {}
+    }
+    vi.stubGlobal('EventSource', MockEventSource)
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/api/events/ticket')) {
+        return new Response(
+          JSON.stringify({ authRequired: true, ticket: 'sse_hash_1' }),
+          { status: 200 },
+        )
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    render(<CountersignConsole apiBaseUrl="http://127.0.0.1:4318" enableSse />)
+
+    await waitFor(() => {
+      expect(screen.getByText(/Live gateway stream/i)).toBeTruthy()
+    })
+    expect(replaceSpy).toHaveBeenCalled()
+    expect(window.location.hash).toBe('')
+    expect(window.sessionStorage.getItem('drycommit.console.token')).toBe(
+      'hash-secret-42',
+    )
+    const reviewsCall = fetchMock.mock.calls[0]
+    expect(new Headers(reviewsCall?.[1]?.headers).get('Authorization')).toBe(
+      'Bearer hash-secret-42',
+    )
+    replaceSpy.mockRestore()
+    window.sessionStorage.clear()
   })
 })

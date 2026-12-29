@@ -48,13 +48,18 @@ describe('canonicalJson & Merkle root', () => {
     expect(canonicalJson({
       bigSci: 1e21,
       bigPlain: 1e20,
+      maxSubnormal: 2.2250738585072009e-308,
+      maxValue: Number.MAX_VALUE,
+      minNormal: 2.2250738585072014e-308,
+      minSubnormal: Number.MIN_VALUE,
+      negMinSubnormal: -Number.MIN_VALUE,
       smallPlain: 1e-4,
       smallSix: 1e-6,
       smallSci: 1e-7,
       negZero: -0.0,
       pow63: 9223372036854775808.0,
     })).toBe(
-      '{"bigPlain":100000000000000000000,"bigSci":1e+21,"negZero":0,"pow63":9223372036854776000,"smallPlain":0.0001,"smallSci":1e-7,"smallSix":0.000001}',
+      '{"bigPlain":100000000000000000000,"bigSci":1e+21,"maxSubnormal":2.225073858507201e-308,"maxValue":1.7976931348623157e+308,"minNormal":2.2250738585072014e-308,"minSubnormal":5e-324,"negMinSubnormal":-5e-324,"negZero":0,"pow63":9223372036854776000,"smallPlain":0.0001,"smallSci":1e-7,"smallSix":0.000001}',
     )
   })
 

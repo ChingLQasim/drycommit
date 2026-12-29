@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { readFile, stat } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
@@ -7,6 +7,8 @@ import { DRYCOMMIT_PROTOCOL } from '@drycommit/core'
 import type { CountersignBroker, ReviewEvent } from './countersign-broker.js'
 
 const MAX_JSON_BODY_BYTES = 64 * 1024
+const SSE_TICKET_TTL_MS = 30_000
+const MAX_SSE_TICKETS = 256
 
 const MIME_TYPES: Readonly<Record<string, string>> = {
   '.html': 'text/html; charset=utf-8',
@@ -102,6 +104,7 @@ export class ReviewHttpServer {
   private readonly authToken?: string
   private server?: Server
   private activeSseClients = new Set<ServerResponse>()
+  private readonly sseTickets = new Map<string, number>()
   private unsubscribe?: () => void
   private keepaliveTimer?: NodeJS.Timeout
   private boundPort = 0
@@ -184,6 +187,7 @@ export class ReviewHttpServer {
       client.end()
     }
     this.activeSseClients.clear()
+    this.sseTickets.clear()
 
     if (!this.server) {
       return
@@ -223,6 +227,15 @@ export class ReviewHttpServer {
 
       if (method === 'GET' && pathname === '/api/reviews') {
         sendJson(res, 200, { items: this.broker.listReviews() })
+        return
+      }
+
+      if (method === 'POST' && pathname === '/api/events/ticket') {
+        if (!this.authToken) {
+          sendJson(res, 200, { authRequired: false })
+          return
+        }
+        sendJson(res, 200, { authRequired: true, ...this.issueSseTicket() })
         return
       }
 
@@ -340,10 +353,14 @@ export class ReviewHttpServer {
     try {
       const data = await readFile(targetPath)
       const ext = path.extname(targetPath).toLowerCase()
-      res.writeHead(200, {
+      const headers: Record<string, string> = {
         'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
         'Cache-Control': ext === '.html' ? 'no-store' : 'public, max-age=3600',
-      })
+      }
+      if (ext === '.html') {
+        headers['Referrer-Policy'] = 'no-referrer'
+      }
+      res.writeHead(200, headers)
       if (headOnly) {
         res.end()
       } else {
@@ -353,6 +370,32 @@ export class ReviewHttpServer {
     } catch {
       return false
     }
+  }
+
+  private issueSseTicket(): { ticket: string; expiresAtEpochMs: number } {
+    const now = Date.now()
+    for (const [ticket, expiresAt] of this.sseTickets.entries()) {
+      if (expiresAt <= now) {
+        this.sseTickets.delete(ticket)
+      }
+    }
+    while (this.sseTickets.size >= MAX_SSE_TICKETS) {
+      const oldest = this.sseTickets.keys().next().value
+      if (oldest === undefined) {
+        break
+      }
+      this.sseTickets.delete(oldest)
+    }
+    const ticket = `sse_${randomBytes(24).toString('base64url')}`
+    const expiresAtEpochMs = now + SSE_TICKET_TTL_MS
+    this.sseTickets.set(ticket, expiresAtEpochMs)
+    return { ticket, expiresAtEpochMs }
+  }
+
+  private consumeSseTicket(ticket: string): boolean {
+    const expiresAt = this.sseTickets.get(ticket)
+    this.sseTickets.delete(ticket)
+    return expiresAt !== undefined && expiresAt > Date.now()
   }
 
   private isAuthorized(req: IncomingMessage, parsedUrl: URL): boolean {
@@ -366,7 +409,11 @@ export class ReviewHttpServer {
         return true
       }
     }
-    if (parsedUrl.pathname === '/api/events') {
+    if (parsedUrl.pathname === '/api/events' && req.method === 'GET') {
+      const ticket = parsedUrl.searchParams.get('ticket')
+      if (ticket && this.consumeSseTicket(ticket)) {
+        return true
+      }
       const queryToken = parsedUrl.searchParams.get('token')
       if (queryToken && tokenEquals(this.authToken, queryToken)) {
         return true
@@ -396,6 +443,8 @@ export class ReviewHttpServer {
     try {
       if (event.type === 'snapshot') {
         res.write(`event: snapshot\ndata: ${JSON.stringify({ items: event.items })}\n\n`)
+      } else if (event.type === 'review-removed') {
+        res.write(`event: review-removed\ndata: ${JSON.stringify({ planToken: event.planToken })}\n\n`)
       } else {
         res.write(`event: review-updated\ndata: ${JSON.stringify(event.item)}\n\n`)
       }

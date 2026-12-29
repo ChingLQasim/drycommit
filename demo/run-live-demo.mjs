@@ -1,15 +1,24 @@
 import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import {
-  DryCommitError,
-  PlanVault,
-} from '../packages/core-ts/dist/index.js'
-import {
-  BashCowDriver,
-  FsGuardDriver,
-} from '../packages/driver-local-ts/dist/index.js'
+import { fileURLToPath } from 'node:url'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const CORE_DIST = path.resolve(__dirname, '../packages/core-ts/dist/index.js')
+const DRIVER_DIST = path.resolve(__dirname, '../packages/driver-local-ts/dist/index.js')
+
+async function loadBuiltPackages() {
+  if (!existsSync(CORE_DIST) || !existsSync(DRIVER_DIST)) {
+    throw new Error(
+      'Missing built dist artifacts. Run "pnpm build" before executing demo/run-live-demo.mjs.',
+    )
+  }
+  const [{ DryCommitError, PlanVault }, { BashCowDriver, FsGuardDriver }] =
+    await Promise.all([import(CORE_DIST), import(DRIVER_DIST)])
+  return { DryCommitError, PlanVault, BashCowDriver, FsGuardDriver }
+}
 
 const FAST = process.argv.includes('--fast')
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, FAST ? 0 : ms))
@@ -82,6 +91,8 @@ async function setupWorkspace() {
 }
 
 async function main() {
+  const { DryCommitError, PlanVault, BashCowDriver, FsGuardDriver } =
+    await loadBuiltPackages()
   const bashDriver = new BashCowDriver({ commandTimeoutMs: 5000 })
   const fsDriver = new FsGuardDriver()
   const vault = new PlanVault({ cleanupIntervalMs: 0 })
@@ -213,12 +224,12 @@ async function main() {
 
     line()
     line(`${c.bold}Agent >${c.reset} commit_staged_plan(${c.cyan}'${sealedFs.planToken.slice(0, 26)}...'${c.reset})`)
-    process.stdout.write('\x1b[?25l')
-  try {
+    try {
       const beginFs = vault.beginCommit(sealedFs.planToken, sessionId)
       await fsDriver.commit(beginFs.artifact)
     } catch (error) {
       if (error instanceof DryCommitError) {
+        vault.invalidate(sealedFs.planToken)
         const pretty = error.message
           .replace(/^\[[^\]]+\]\s*/, '')
           .replace(/(sha256:[0-9a-f]{8})[0-9a-f]+/g, '$1...')

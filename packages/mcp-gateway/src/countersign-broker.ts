@@ -16,15 +16,19 @@ export type CountersignHandler = (
 export type ReviewEvent =
   | { readonly type: 'snapshot'; readonly items: readonly PendingReviewItem[] }
   | { readonly type: 'review-updated'; readonly item: PendingReviewItem }
+  | { readonly type: 'review-removed'; readonly planToken: string }
 
 export interface CountersignBrokerOptions {
   readonly mode?: CountersignMode
   readonly handler?: CountersignHandler
   readonly maxHistoryItems?: number
+  readonly maxPendingItems?: number
   readonly now?: () => number
 }
 
 const DEFAULT_MAX_HISTORY_ITEMS = 200
+const DEFAULT_MAX_PENDING_ITEMS = 100
+const MAX_TIMEOUT_MS = 2_147_483_647
 const FINALIZED_STATUSES = new Set<ReviewItemStatus>([
   'APPROVED',
   'REJECTED',
@@ -41,6 +45,7 @@ export class CountersignBroker {
   private readonly mode: CountersignMode
   private readonly handler?: CountersignHandler
   private readonly maxHistoryItems: number
+  private readonly maxPendingItems: number
   private readonly now: () => number
   private readonly items = new Map<string, PendingReviewItem>()
   private readonly waiters = new Map<string, Waiter>()
@@ -49,7 +54,16 @@ export class CountersignBroker {
   public constructor(options: CountersignBrokerOptions = {}) {
     this.mode = options.mode ?? (options.handler ? 'console' : 'reject-unattended')
     this.handler = options.handler
-    this.maxHistoryItems = options.maxHistoryItems ?? DEFAULT_MAX_HISTORY_ITEMS
+    const maxHistoryItems = options.maxHistoryItems ?? DEFAULT_MAX_HISTORY_ITEMS
+    if (!Number.isInteger(maxHistoryItems) || maxHistoryItems < 0) {
+      throw new Error('CountersignBroker maxHistoryItems must be an integer >= 0.')
+    }
+    const maxPendingItems = options.maxPendingItems ?? DEFAULT_MAX_PENDING_ITEMS
+    if (!Number.isInteger(maxPendingItems) || maxPendingItems < 1) {
+      throw new Error('CountersignBroker maxPendingItems must be an integer >= 1.')
+    }
+    this.maxHistoryItems = maxHistoryItems
+    this.maxPendingItems = maxPendingItems
     this.now = options.now ?? (() => Date.now())
   }
 
@@ -62,6 +76,9 @@ export class CountersignBroker {
     createdAtEpochMs: number
     expiresAtEpochMs: number
   }): PendingReviewItem {
+    this.expireOverdueItems()
+    this.enforcePendingLimit()
+
     const item: PendingReviewItem = {
       planToken: input.planToken,
       sessionId: input.sessionId,
@@ -73,8 +90,8 @@ export class CountersignBroker {
       expiresAtEpochMs: input.expiresAtEpochMs,
     }
     this.items.set(item.planToken, item)
-    this.pruneHistory()
     this.emit({ type: 'review-updated', item })
+    this.pruneHistory(item.planToken)
     return item
   }
 
@@ -83,12 +100,21 @@ export class CountersignBroker {
     justification: string,
     signal?: AbortSignal,
   ): Promise<CountersignDecision> {
+    this.expireOverdueItems()
     const existing = this.items.get(planToken)
     if (!existing) {
       return {
         approved: false,
         feedback: `Review item '${planToken}' was not found.`,
       }
+    }
+    if (existing.status === 'EXPIRED' || existing.expiresAtEpochMs <= this.now()) {
+      const feedback =
+        existing.reviewerFeedback ?? 'Plan review expired before reviewer responded.'
+      if (existing.status !== 'EXPIRED') {
+        this.markStatus(planToken, 'EXPIRED', feedback)
+      }
+      return { approved: false, feedback }
     }
 
     const pending: PendingReviewItem = {
@@ -134,8 +160,18 @@ export class CountersignBroker {
     }
 
     return new Promise<CountersignDecision>((resolve) => {
+      let expiryTimer: NodeJS.Timeout | undefined
+      const clearWaiterResources = () => {
+        signal?.removeEventListener('abort', onAbort)
+        if (expiryTimer !== undefined) {
+          clearTimeout(expiryTimer)
+          expiryTimer = undefined
+        }
+      }
+
       const onAbort = () => {
         this.waiters.delete(planToken)
+        clearWaiterResources()
         const decision: CountersignDecision = {
           approved: false,
           feedback: 'Countersign request aborted before reviewer responded.',
@@ -146,14 +182,24 @@ export class CountersignBroker {
 
       const waiter: Waiter = {
         resolve: (decision) => {
-          signal?.removeEventListener('abort', onAbort)
+          clearWaiterResources()
           resolve(decision)
         },
-        cleanup: () => {
-          signal?.removeEventListener('abort', onAbort)
-        },
+        cleanup: clearWaiterResources,
       }
       signal?.addEventListener('abort', onAbort, { once: true })
+
+      const remainingMs = Math.max(0, existing.expiresAtEpochMs - this.now())
+      const delayMs = Math.min(remainingMs, MAX_TIMEOUT_MS)
+      expiryTimer = setTimeout(() => {
+        this.markStatus(
+          planToken,
+          'EXPIRED',
+          'Plan review expired before reviewer responded.',
+        )
+      }, delayMs)
+      expiryTimer.unref()
+
       this.waiters.set(planToken, waiter)
     })
   }
@@ -182,8 +228,8 @@ export class CountersignBroker {
       ...(feedback ? { reviewerFeedback: feedback } : {}),
     }
     this.items.set(planToken, updated)
-    this.pruneHistory()
     this.emit({ type: 'review-updated', item: updated })
+    this.pruneHistory(planToken)
 
     const waiter = this.waiters.get(planToken)
     if (waiter) {
@@ -223,15 +269,17 @@ export class CountersignBroker {
       ...(feedback ? { reviewerFeedback: feedback } : {}),
     }
     this.items.set(planToken, updated)
-    this.pruneHistory()
     this.emit({ type: 'review-updated', item: updated })
+    this.pruneHistory(planToken)
   }
 
   public getReview(planToken: string): PendingReviewItem | undefined {
+    this.expireOverdueItems()
     return this.items.get(planToken)
   }
 
   public listReviews(): PendingReviewItem[] {
+    this.expireOverdueItems()
     return [...this.items.values()].sort(
       (a, b) => b.createdAtEpochMs - a.createdAtEpochMs,
     )
@@ -257,7 +305,80 @@ export class CountersignBroker {
     this.listeners.clear()
   }
 
-  private pruneHistory(): void {
+  private expireOverdueItems(): void {
+    const now = this.now()
+    let expiredAny = false
+    for (const [token, item] of this.items.entries()) {
+      if (FINALIZED_STATUSES.has(item.status) || item.expiresAtEpochMs > now) {
+        continue
+      }
+      expiredAny = true
+      const feedback = 'Plan review expired before reviewer responded.'
+      const waiter = this.waiters.get(token)
+      if (waiter) {
+        this.waiters.delete(token)
+        waiter.resolve({ approved: false, feedback })
+      }
+      const updated: PendingReviewItem = {
+        ...item,
+        status: 'EXPIRED',
+        decidedAtEpochMs: now,
+        reviewerFeedback: feedback,
+      }
+      this.items.set(token, updated)
+      this.emit({ type: 'review-updated', item: updated })
+    }
+    if (expiredAny) {
+      this.pruneHistory()
+    }
+  }
+
+  private enforcePendingLimit(): void {
+    let activeCount = 0
+    for (const item of this.items.values()) {
+      if (!FINALIZED_STATUSES.has(item.status)) {
+        activeCount += 1
+      }
+    }
+    while (activeCount >= this.maxPendingItems) {
+      let victimToken: string | undefined
+      let victimItem: PendingReviewItem | undefined
+      for (const [token, item] of this.items.entries()) {
+        if (FINALIZED_STATUSES.has(item.status)) {
+          continue
+        }
+        if (item.status === 'STAGED') {
+          victimToken = token
+          victimItem = item
+          break
+        }
+        if (victimToken === undefined) {
+          victimToken = token
+          victimItem = item
+        }
+      }
+      if (victimToken === undefined || victimItem === undefined) {
+        break
+      }
+      const feedback = 'Evicted because pending review queue exceeded maxPendingItems.'
+      const waiter = this.waiters.get(victimToken)
+      if (waiter) {
+        this.waiters.delete(victimToken)
+        waiter.resolve({ approved: false, feedback })
+      }
+      const evicted: PendingReviewItem = {
+        ...victimItem,
+        status: 'EXPIRED',
+        decidedAtEpochMs: this.now(),
+        reviewerFeedback: feedback,
+      }
+      this.items.set(victimToken, evicted)
+      this.emit({ type: 'review-updated', item: evicted })
+      activeCount -= 1
+    }
+  }
+
+  private pruneHistory(excludeToken?: string): void {
     if (this.items.size <= this.maxHistoryItems) {
       return
     }
@@ -265,8 +386,12 @@ export class CountersignBroker {
       if (this.items.size <= this.maxHistoryItems) {
         break
       }
+      if (token === excludeToken) {
+        continue
+      }
       if (FINALIZED_STATUSES.has(item.status)) {
         this.items.delete(token)
+        this.emit({ type: 'review-removed', planToken: token })
       }
     }
   }
@@ -287,8 +412,8 @@ export class CountersignBroker {
       ...(feedback ? { reviewerFeedback: feedback } : {}),
     }
     this.items.set(planToken, updated)
-    this.pruneHistory()
     this.emit({ type: 'review-updated', item: updated })
+    this.pruneHistory(planToken)
   }
 
   private emit(event: ReviewEvent): void {

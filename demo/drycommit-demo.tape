@@ -1,5 +1,6 @@
 Output packages/dsh-plugin/assets/drycommit-demo.gif
 
+# Prerequisite: run "pnpm build" before recording ("vhs demo/drycommit-demo.tape").
 Require node
 Require vhs
 
@@ -16,4 +17,5 @@ Set TypingSpeed 40ms
 
 Type "node demo/run-live-demo.mjs"
 Enter
-Sleep 11.8s
+Wait+Screen@60s /Zero unintended writes\./
+Sleep 2.5s

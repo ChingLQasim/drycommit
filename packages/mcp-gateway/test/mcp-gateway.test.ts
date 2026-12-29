@@ -43,6 +43,7 @@ afterEach(async () => {
 
 async function createHarness(options?: {
   withHttpConsole?: boolean
+  authToken?: string
   maxRehearsalAttempts?: number
 }): Promise<TestHarness> {
   const records = new Map<string, string>([
@@ -146,7 +147,12 @@ async function createHarness(options?: {
 
   let reviewServer: ReviewHttpServer | undefined
   if (options?.withHttpConsole) {
-    reviewServer = new ReviewHttpServer({ broker, host: '127.0.0.1', port: 0 })
+    reviewServer = new ReviewHttpServer({
+      broker,
+      host: '127.0.0.1',
+      port: 0,
+      authToken: options.authToken,
+    })
     await reviewServer.start()
   }
 
@@ -686,5 +692,211 @@ describe('@drycommit/mcp-gateway integration', () => {
     })
     const receiptCustom = JSON.parse(getText(resCustom)) as RehearsalReceipt
     expect(receiptCustom.blastRadius.warnings.some((w) => w.includes('shrinks target'))).toBe(true)
+  })
+
+  it('issues single-use SSE tickets, emits review-removed on prune, and enforces maxPendingItems + expiry [H1/M2]', async () => {
+    let now = 1_000_000
+    const events: Array<{ type: string; planToken?: string }> = []
+    const broker = new CountersignBroker({
+      mode: 'console',
+      maxHistoryItems: 2,
+      maxPendingItems: 2,
+      now: () => now,
+    })
+    broker.subscribe((ev) => {
+      events.push({
+        type: ev.type,
+        planToken: ev.type === 'review-removed' ? ev.planToken : ev.type === 'review-updated' ? ev.item.planToken : undefined,
+      })
+    })
+
+    const makeItem = (token: string, ttlMs = 5_000) => ({
+      planToken: token,
+      sessionId: 's1',
+      toolName: 'update_record',
+      lockedArgsPreview: '{}',
+      receipt: {
+        protocol: 'drycommit/v1' as const,
+        executionPhase: 'REHEARSAL_ONLY_NOT_COMMITTED' as const,
+        toolName: 'update_record',
+        planToken: token,
+        expiresAtEpochMs: now + ttlMs,
+        policyVerdict: 'NEEDS_HUMAN_COUNTERSIGN' as const,
+        blastRadius: {
+          severity: 'MEDIUM' as const,
+          summary: 'test',
+          metrics: {
+            filesCreated: 0,
+            filesModified: 1,
+            filesDeleted: 0,
+            trackedDirtyFilesTouched: 0,
+            linesAdded: 1,
+            linesRemoved: 0,
+          },
+          warnings: [],
+        },
+        diffs: [],
+        agentGuidance: 'review',
+      },
+      createdAtEpochMs: now,
+      expiresAtEpochMs: now + ttlMs,
+    })
+
+    broker.registerStaged(makeItem('p1'))
+    const p1Promise = broker.requestApproval('p1', 'wait for review')
+    broker.registerStaged(makeItem('p2'))
+    // Adding p3 must evict p2 (oldest STAGED) to EXPIRED, then prune history.
+    broker.registerStaged(makeItem('p3'))
+    expect(broker.getReview('p2')).toBeUndefined()
+    expect(events.some((e) => e.type === 'review-removed' && e.planToken === 'p2')).toBe(true)
+
+    // Expiring p1 must resolve its pending waiter cleanly.
+    now += 6_000
+    expect(broker.getReview('p1')?.status).toBe('EXPIRED')
+    const p1Decision = await p1Promise
+    expect(p1Decision.approved).toBe(false)
+    expect(p1Decision.feedback).toContain('expired')
+
+    // End-to-end ReviewHttpServer ticket exchange + single-use enforcement + review-removed SSE event.
+    const serverBroker = new CountersignBroker({ mode: 'console', maxHistoryItems: 1 })
+    const server = new ReviewHttpServer({
+      broker: serverBroker,
+      host: '127.0.0.1',
+      port: 0,
+      authToken: 'ticket-secret',
+    })
+    const url = await server.start()
+    cleanups.push(() => server.close())
+
+    const unauthTicket = await fetch(`${url}/api/events/ticket`, { method: 'POST' })
+    expect(unauthTicket.status).toBe(401)
+
+    const ticketRes = await fetch(`${url}/api/events/ticket`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ticket-secret' },
+    })
+    expect(ticketRes.status).toBe(200)
+    const { ticket } = (await ticketRes.json()) as { ticket: string }
+    expect(ticket).toMatch(/^sse_/)
+
+    const htmlRes = await fetch(`${url}/`)
+    if (htmlRes.status === 200) {
+      expect(htmlRes.headers.get('referrer-policy')).toBe('no-referrer')
+    }
+
+    const ac = new AbortController()
+    const sseRes = await fetch(`${url}/api/events?ticket=${encodeURIComponent(ticket)}`, {
+      signal: ac.signal,
+    })
+    expect(sseRes.status).toBe(200)
+
+    // Replaying the same single-use ticket must be rejected.
+    const replayRes = await fetch(`${url}/api/events?ticket=${encodeURIComponent(ticket)}`)
+    expect(replayRes.status).toBe(401)
+
+    const reader = sseRes.body!.getReader()
+    const decoder = new TextDecoder()
+    let streamText = ''
+    const pump = (async () => {
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          streamText += decoder.decode(value, { stream: true })
+          if (streamText.includes('event: review-removed')) {
+            ac.abort()
+            break
+          }
+        }
+      } catch {
+        // Expected on abort.
+      }
+    })()
+
+    // Trigger review-removed event via history pruning.
+    serverBroker.registerStaged(makeItem('h1', 60_000))
+    serverBroker.markStatus('h1', 'APPROVED')
+    serverBroker.registerStaged(makeItem('h2', 60_000))
+    await pump
+
+    expect(streamText).toContain('event: snapshot')
+    expect(streamText).toContain('event: review-updated')
+    expect(streamText).toContain('event: review-removed')
+    expect(streamText).toContain('"planToken":"h1"')
+    broker.dispose()
+    serverBroker.dispose()
+  })
+
+  it('completes end-to-end authenticated gateway approval via /api/events/ticket and Bearer decision [H1]', async () => {
+    const h = await createHarness({ withHttpConsole: true, authToken: 'e2e-token' })
+    const url = h.reviewServer!.url
+
+    const staged = await h.downstreamClient.callTool({
+      name: 'update_record',
+      arguments: { id: 'doc-1', content: 'updated body' },
+    })
+    const receipt = JSON.parse(getText(staged)) as RehearsalReceipt
+
+    const commitPromise = h.downstreamClient.callTool({
+      name: COMMIT_STAGED_PLAN_TOOL_NAME,
+      arguments: { planToken: receipt.planToken, justification: 'Remote authenticated approval.' },
+    })
+
+    // Unauthenticated calls fail with 401.
+    expect((await fetch(`${url}/api/reviews`)).status).toBe(401)
+    expect((await fetch(`${url}/api/events/ticket`, { method: 'POST' })).status).toBe(401)
+
+    // Ticket exchange succeeds with Bearer auth.
+    const ticketRes = await fetch(`${url}/api/events/ticket`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer e2e-token' },
+    })
+    expect(ticketRes.status).toBe(200)
+    const { ticket } = (await ticketRes.json()) as { ticket: string }
+    const ac = new AbortController()
+    const sseRes = await fetch(`${url}/api/events?ticket=${encodeURIComponent(ticket)}`, {
+      signal: ac.signal,
+    })
+    expect(sseRes.status).toBe(200)
+    ac.abort()
+
+    // Poll until status transitions to PENDING_COUNTERSIGN with Bearer auth.
+    let pendingFound = false
+    for (let i = 0; i < 40; i += 1) {
+      const reviewsRes = await fetch(`${url}/api/reviews`, {
+        headers: { Authorization: 'Bearer e2e-token' },
+      })
+      expect(reviewsRes.status).toBe(200)
+      const { items } = (await reviewsRes.json()) as {
+        items: Array<{ planToken: string; status: string }>
+      }
+      if (
+        items.some(
+          (i) => i.planToken === receipt.planToken && i.status === 'PENDING_COUNTERSIGN',
+        )
+      ) {
+        pendingFound = true
+        break
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    expect(pendingFound).toBe(true)
+
+    const approveRes = await fetch(
+      `${url}/api/reviews/${encodeURIComponent(receipt.planToken!)}/decision`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer e2e-token',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ approved: true }),
+      },
+    )
+    expect(approveRes.status).toBe(200)
+
+    const committed = await commitPromise
+    expect(committed.isError).toBe(false)
+    expect(h.records.get('doc-1')).toBe('updated body')
   })
 })

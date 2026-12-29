@@ -178,7 +178,9 @@ async function main(): Promise<void> {
     })
     const url = await reviewServer.start()
     // Stdio hygiene: never write diagnostics to stdout (reserved for MCP JSON-RPC).
-    process.stderr.write(`[drycommit-mcp-gateway] Countersign console listening at ${url}\n`)
+    process.stderr.write(
+      `[drycommit-mcp-gateway] Countersign console listening at ${url}${authToken ? ' (Bearer auth enabled; enter token in console UI or open with #token=<token>)' : ''}\n`,
+    )
   }
 
   const upstreamTransport = new StdioClientTransport({

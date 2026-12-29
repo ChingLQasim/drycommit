@@ -65,15 +65,35 @@ async function fingerprintFile(absPath: string, maxFileSizeBytes: number): Promi
   return formatSha256Fingerprint(buf)
 }
 
+const HARMLESS_DEV_NULL_PATTERN =
+  /(?:\d?&?>>?\|?\s*['"]?\/dev\/null['"]?|\bof=['"]?\/dev\/null['"]?)/g
+
 const DEGRADED_OUTSIDE_WRITE_PATTERNS: readonly RegExp[] = [
-  /(?:^|[;&|]\s*|\d?)>>?\s*(?:\/|~\/|\$HOME\/|\$\{HOME\}\/)/,
-  /(?:^|[;&|]\s*|\d?)>>?\s*\.\.(?:\/|\s|$)/,
-  /\btee\s+(?:-[a-zA-Z]+\s+)*(?:\/|~\/|\$HOME\/|\$\{HOME\}\/|\.\.\/)/,
-  /\b(?:rm|mv|cp|chmod|chown|touch|mkdir|truncate|ln)\b[^;&|\n]*\s(?:\/|~\/|\$HOME\/|\$\{HOME\}\/|\.\.\/)/,
+  // Shell redirections (>, >>, >|, &>, &>>) to absolute, home, traversal, or dynamic targets.
+  /(?:^|[;&|()\s]|\d|&)>>?\|?\s*['"]?(?:\/|~|\$|\.\.(?:\/|\s|['"]|$)|`)/,
+  // tee writing to absolute, home, traversal, or dynamic targets.
+  /(?:^|[;&|(`]\s*|\s)tee\b[^;&|\n]*\s['"]?(?:\/|~|\$|\.\.(?:\/|\s|['"]|$)|`)/,
+  // File-mutating commands referencing outside or dynamic paths.
+  /(?:^|[;&|(`]\s*|\s)(?:rm|mv|cp|chmod|chown|touch|mkdir|rmdir|truncate|ln|install|unlink|shred|rsync)\b[^;&|\n]*\s['"]?(?:\/|~|\$|\.\.(?:\/|\s|['"]|$)|`)/,
+  // dd writing to outside or dynamic of= paths.
+  /\bdd\b[^;&|\n]*\bof=['"]?(?:\/|~|\$|\.\.(?:\/|\s|['"]|$)|`)/,
+  // In-place sed editing targeting outside or dynamic paths.
+  /(?:^|[;&|(`]\s*|\s)sed\b[^;&|\n]*(?:-[a-zA-Z]*i|--in-place)[^;&|\n]*\s['"]?(?:\/|~|\$|\.\.(?:\/|\s|['"]|$)|`)/,
+  // tar / patch directory-switching flags targeting outside or dynamic paths.
+  /(?:^|[;&|(`]\s*|\s)(?:tar|patch)\b[^;&|\n]*(?:\s(?:-C|-d|--directory)(?:=|\s+))['"]?(?:\/|~|\$|\.\.(?:\/|\s|['"]|$)|`)/,
+  // git repository/work-tree flags targeting outside or dynamic paths.
+  /(?:^|[;&|(`]\s*|\s)git\b[^;&|\n]*(?:\s(?:-C|--work-tree|--git-dir)(?:=|\s+))['"]?(?:\/|~|\$|\.\.(?:\/|\s|['"]|$)|`)/,
+  // Downloaders writing files directly to disk.
+  /(?:^|[;&|(`]\s*|\s)(?:curl|wget)\b[^;&|\n]*(?:\s(?:-o|-O|--output|--output-document|-P|--directory-prefix)(?:=|\s+|$))/,
+  // find with outside/dynamic root combined with mutating/exec actions.
+  /(?:^|[;&|(`]\s*|\s)find\b[^;&|\n]*\s['"]?(?:\/|~|\$|\.\.(?:\/|\s|['"]|$)|`)[^;&|\n]*\s(?:-(?:delete|exec|execdir|ok))\b/,
+  // Script interpreters, nested shells, and indirect launchers that can mutate arbitrary host paths.
+  /(?:^|[;&|(`]\s*|\$\(\s*)(?:(?:\/[^\s;&|]*\/)?(?:env\s+(?:-[^\s]+\s+|[A-Za-z_][A-Za-z0-9_]*=[^\s]+\s+)*)?)?(?:\/[^\s;&|]*\/)?(?:python(?:\d+(?:\.\d+)*)?|node|deno|bun|perl|ruby|php|lua|g?awk|mawk|nawk|sh|bash|zsh|dash|ksh|fish|eval|exec|xargs)(?=\s|$|[;&|)`])/,
 ]
 
 function hasDegradedOutsideWrite(command: string): boolean {
-  return DEGRADED_OUTSIDE_WRITE_PATTERNS.some((pattern) => pattern.test(command))
+  const sanitized = command.replace(HARMLESS_DEV_NULL_PATTERN, ' ')
+  return DEGRADED_OUTSIDE_WRITE_PATTERNS.some((pattern) => pattern.test(sanitized))
 }
 
 export interface SandboxCapabilities {
@@ -90,6 +110,7 @@ export interface BashCowDriverOptions {
   readonly maxAutoDeleteFiles?: number
   readonly maxSnapshotFiles?: number
   readonly maxFileSizeBytes?: number
+  readonly requireWriteIsolation?: boolean
   readonly capabilitiesOverride?: SandboxCapabilities
 }
 
@@ -261,6 +282,7 @@ export class BashCowDriver {
   private readonly maxAutoDeleteFiles: number
   private readonly maxSnapshotFiles: number
   private readonly maxFileSizeBytes: number
+  private readonly requireWriteIsolation: boolean
   private readonly capabilitiesOverride?: SandboxCapabilities
   private readonly activeArtifactDirs = new Set<string>()
 
@@ -269,6 +291,7 @@ export class BashCowDriver {
     this.maxAutoDeleteFiles = options.maxAutoDeleteFiles ?? 20
     this.maxSnapshotFiles = options.maxSnapshotFiles ?? DEFAULT_MAX_SNAPSHOT_FILES
     this.maxFileSizeBytes = options.maxFileSizeBytes ?? DEFAULT_MAX_FILE_SIZE_BYTES
+    this.requireWriteIsolation = options.requireWriteIsolation ?? false
     this.capabilitiesOverride = options.capabilitiesOverride
   }
 
@@ -305,13 +328,13 @@ export class BashCowDriver {
       }
     }
 
-    if (!caps.hasWriteIsolation && hasDegradedOutsideWrite(input.command)) {
+    if (!caps.hasWriteIsolation && this.requireWriteIsolation) {
       return {
         policyVerdict: 'HARD_BLOCKED',
         blastRadius: {
           severity: 'CRITICAL',
           summary:
-            'Blocked out-of-workspace write pattern because host lacks OS write-isolation sandbox (install bwrap on Linux).',
+            'Blocked rehearsal because requireWriteIsolation is enabled and host lacks OS write-isolation sandbox (install macOS sandbox-exec or Linux bwrap).',
           metrics: {
             filesCreated: 0,
             filesModified: 0,
@@ -321,7 +344,32 @@ export class BashCowDriver {
             linesRemoved: 0,
           },
           warnings: [
-            'CRITICAL: Without sandbox-exec or bubblewrap (bwrap), absolute or traversal writes could mutate the real host filesystem during rehearsal.',
+            'CRITICAL: Unisolated degraded rehearsal is disallowed when requireWriteIsolation is true.',
+          ],
+        },
+        diffs: [],
+        preStateFingerprints: [],
+        artifact: null,
+      }
+    }
+
+    if (!caps.hasWriteIsolation && hasDegradedOutsideWrite(input.command)) {
+      return {
+        policyVerdict: 'HARD_BLOCKED',
+        blastRadius: {
+          severity: 'CRITICAL',
+          summary:
+            'Blocked out-of-workspace writes, dynamic redirections, or unisolated script interpreters because host lacks OS write-isolation sandbox (install bwrap on Linux).',
+          metrics: {
+            filesCreated: 0,
+            filesModified: 0,
+            filesDeleted: 0,
+            trackedDirtyFilesTouched: 0,
+            linesAdded: 0,
+            linesRemoved: 0,
+          },
+          warnings: [
+            'CRITICAL: Without sandbox-exec or bubblewrap (bwrap), out-of-workspace writes, dynamic redirections, and script interpreters could mutate the real host filesystem during rehearsal.',
           ],
         },
         diffs: [],
@@ -731,7 +779,7 @@ export class BashCowDriver {
 
       if (!caps.hasWriteIsolation) {
         warnings.push(
-          "WARNING: Host lacks OS write-isolation sandbox (install bubblewrap 'bwrap' on Linux); degraded rehearsal cannot guarantee write isolation outside workspace.",
+          "WARNING: Host lacks OS write-isolation sandbox (install bubblewrap 'bwrap' on Linux); degraded rehearsal executed without kernel write isolation and cannot guarantee the real host filesystem was not modified during rehearsal. Verify host state before committing, or set requireWriteIsolation: true to fail closed.",
         )
         policyVerdict = 'NEEDS_HUMAN_COUNTERSIGN'
         if (severity === 'LOW' || severity === 'MEDIUM') {

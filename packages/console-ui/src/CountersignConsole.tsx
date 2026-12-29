@@ -9,17 +9,80 @@ import type {
   PendingReviewItem,
   RehearsalReceipt,
   ReviewDecisionResponse,
+  ReviewRemovedPayload,
   ReviewsSnapshotPayload,
+  SseTicketResponse,
 } from './types'
 
 export interface CountersignConsoleProps {
   readonly apiBaseUrl?: string
+  readonly authToken?: string
   readonly initialItems?: readonly PendingReviewItem[]
   readonly enableSse?: boolean
 }
 
 type ConsoleTab = 'queue' | 'inspector'
-type ConnectionState = 'connecting' | 'live' | 'offline'
+type ConnectionState = 'connecting' | 'live' | 'auth-required' | 'offline'
+
+const CONSOLE_TOKEN_STORAGE_KEY = 'drycommit.console.token'
+
+function buildAuthHeaders(
+  token: string,
+  extra?: Record<string, string>,
+): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra ?? {}) }
+  if (token.length > 0) {
+    headers.Authorization = `Bearer ${token}`
+  }
+  return headers
+}
+
+function readInitialBrowserToken(): string {
+  if (typeof window === 'undefined') {
+    return ''
+  }
+  const hash = window.location.hash
+  if (hash.startsWith('#')) {
+    const hashToken = new URLSearchParams(hash.slice(1)).get('token')?.trim()
+    if (hashToken) {
+      try {
+        window.history.replaceState(
+          null,
+          '',
+          window.location.pathname + window.location.search,
+        )
+      } catch {
+        // Ignore history API restrictions.
+      }
+      try {
+        window.sessionStorage.setItem(CONSOLE_TOKEN_STORAGE_KEY, hashToken)
+      } catch {
+        // Ignore storage restrictions.
+      }
+      return hashToken
+    }
+  }
+  try {
+    return window.sessionStorage.getItem(CONSOLE_TOKEN_STORAGE_KEY)?.trim() ?? ''
+  } catch {
+    return ''
+  }
+}
+
+function saveBrowserToken(token: string): void {
+  if (typeof window === 'undefined') {
+    return
+  }
+  try {
+    if (token.length > 0) {
+      window.sessionStorage.setItem(CONSOLE_TOKEN_STORAGE_KEY, token)
+    } else {
+      window.sessionStorage.removeItem(CONSOLE_TOKEN_STORAGE_KEY)
+    }
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
 
 function upsertItem(
   items: readonly PendingReviewItem[],
@@ -71,6 +134,7 @@ function isValidPendingReviewItem(value: unknown): value is PendingReviewItem {
 
 export function CountersignConsole({
   apiBaseUrl = '',
+  authToken,
   initialItems = [],
   enableSse = true,
 }: CountersignConsoleProps) {
@@ -82,8 +146,16 @@ export function CountersignConsole({
   const [connectionState, setConnectionState] = useState<ConnectionState>(
     initialItems.length > 0 && !enableSse ? 'offline' : 'connecting',
   )
+  const [storedToken, setStoredToken] = useState<string>(() =>
+    authToken ? '' : readInitialBrowserToken(),
+  )
+  const [tokenInput, setTokenInput] = useState('')
+  const [authError, setAuthError] = useState<string | null>(null)
+  const [reconnectNonce, setReconnectNonce] = useState(0)
   const [submittingToken, setSubmittingToken] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
+
+  const effectiveToken = (authToken ?? storedToken).trim()
 
   // Offline Receipt Inspector state.
   const [rawReceiptJson, setRawReceiptJson] = useState(() =>
@@ -104,74 +176,189 @@ export function CountersignConsole({
 
   useEffect(() => {
     let cancelled = false
-    const endpoint = `${apiBaseUrl}/api/reviews`
-    if (typeof fetch === 'function') {
-      fetch(endpoint)
-        .then(async (response) => {
-          if (!response.ok) {
-            throw new Error(`HTTP ${response.status}`)
+    let source: EventSource | undefined
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+
+    const connect = async () => {
+      if (typeof fetch !== 'function') {
+        if (!cancelled) {
+          setConnectionState('offline')
+        }
+        return
+      }
+
+      try {
+        const response = await fetch(
+          `${apiBaseUrl}/api/reviews`,
+          effectiveToken
+            ? { headers: buildAuthHeaders(effectiveToken) }
+            : undefined,
+        )
+        if (response.status === 401) {
+          if (!cancelled) {
+            setConnectionState('auth-required')
+            setAuthError(
+              effectiveToken
+                ? 'Invalid console token (HTTP 401). Please verify your token and try again.'
+                : null,
+            )
           }
-          const payload = (await response.json()) as ReviewsSnapshotPayload
-          if (!cancelled && Array.isArray(payload.items)) {
-            setItems(payload.items.filter(isValidPendingReviewItem))
+          return
+        }
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`)
+        }
+        const payload = (await response.json()) as ReviewsSnapshotPayload
+        if (cancelled) {
+          return
+        }
+        if (Array.isArray(payload.items)) {
+          setItems(payload.items.filter(isValidPendingReviewItem))
+        }
+        setAuthError(null)
+
+        if (!enableSse || typeof EventSource === 'undefined') {
+          setConnectionState('live')
+          return
+        }
+
+        let sseUrl = `${apiBaseUrl}/api/events`
+        if (effectiveToken) {
+          const ticketRes = await fetch(`${apiBaseUrl}/api/events/ticket`, {
+            method: 'POST',
+            headers: buildAuthHeaders(effectiveToken),
+          })
+          if (ticketRes.status === 401) {
+            if (!cancelled) {
+              setConnectionState('auth-required')
+              setAuthError('Invalid console token (HTTP 401).')
+            }
+            return
+          }
+          if (ticketRes.ok) {
+            const ticketData = (await ticketRes.json()) as SseTicketResponse
+            if (ticketData.ticket) {
+              sseUrl = `${apiBaseUrl}/api/events?ticket=${encodeURIComponent(ticketData.ticket)}`
+            }
+          } else if (ticketRes.status === 404) {
+            sseUrl = `${apiBaseUrl}/api/events?token=${encodeURIComponent(effectiveToken)}`
+          } else {
+            throw new Error(`Ticket request failed (HTTP ${ticketRes.status})`)
+          }
+        }
+
+        if (cancelled) {
+          return
+        }
+
+        source = new EventSource(sseUrl)
+        source.addEventListener('open', () => {
+          if (!cancelled) {
             setConnectionState('live')
           }
         })
-        .catch(() => {
-          if (!cancelled) {
-            setConnectionState('offline')
+        source.addEventListener('snapshot', (event) => {
+          try {
+            const snap = JSON.parse(
+              (event as MessageEvent<string>).data,
+            ) as ReviewsSnapshotPayload
+            if (!cancelled && Array.isArray(snap.items)) {
+              setItems(snap.items.filter(isValidPendingReviewItem))
+              setConnectionState('live')
+            }
+          } catch {
+            // Ignore malformed SSE payloads.
           }
         })
-    } else {
-      setConnectionState('offline')
-    }
+        source.addEventListener('review-updated', (event) => {
+          try {
+            const item = JSON.parse(
+              (event as MessageEvent<string>).data,
+            ) as unknown
+            if (!cancelled && isValidPendingReviewItem(item)) {
+              setItems((current) => upsertItem(current, item))
+            }
+          } catch {
+            // Ignore malformed SSE payloads.
+          }
+        })
+        source.addEventListener('review-removed', (event) => {
+          try {
+            const removed = JSON.parse(
+              (event as MessageEvent<string>).data,
+            ) as ReviewRemovedPayload
+            if (
+              !cancelled &&
+              typeof removed?.planToken === 'string' &&
+              removed.planToken.length > 0
+            ) {
+              setItems((current) =>
+                current.filter((item) => item.planToken !== removed.planToken),
+              )
+            }
+          } catch {
+            // Ignore malformed SSE payloads.
+          }
+        })
+        source.addEventListener('error', () => {
+          if (cancelled) {
+            return
+          }
+          setConnectionState('offline')
+          if (effectiveToken) {
+            source?.close()
+            source = undefined
+            reconnectTimer = setTimeout(() => {
+              if (!cancelled) {
+                setReconnectNonce((n) => n + 1)
+              }
+            }, 2000)
+          }
+        })
 
-    if (!enableSse || typeof EventSource === 'undefined') {
-      return () => {
-        cancelled = true
-      }
-    }
-
-    const source = new EventSource(`${apiBaseUrl}/api/events`)
-    source.addEventListener('open', () => {
-      if (!cancelled) {
         setConnectionState('live')
-      }
-    })
-    source.addEventListener('snapshot', (event) => {
-      try {
-        const payload = JSON.parse(
-          (event as MessageEvent<string>).data,
-        ) as ReviewsSnapshotPayload
-        if (!cancelled && Array.isArray(payload.items)) {
-          setItems(payload.items.filter(isValidPendingReviewItem))
-          setConnectionState('live')
-        }
       } catch {
-        // Ignore malformed SSE payloads.
-      }
-    })
-    source.addEventListener('review-updated', (event) => {
-      try {
-        const item = JSON.parse((event as MessageEvent<string>).data) as unknown
-        if (!cancelled && isValidPendingReviewItem(item)) {
-          setItems((current) => upsertItem(current, item))
+        if (!cancelled) {
+          setConnectionState('offline')
         }
-      } catch {
-        // Ignore malformed SSE payloads.
       }
-    })
-    source.addEventListener('error', () => {
-      if (!cancelled) {
-        setConnectionState('offline')
-      }
-    })
+    }
+
+    void connect()
 
     return () => {
       cancelled = true
-      source.close()
+      if (reconnectTimer !== undefined) {
+        clearTimeout(reconnectTimer)
+      }
+      source?.close()
     }
-  }, [apiBaseUrl, enableSse])
+  }, [apiBaseUrl, enableSse, effectiveToken, reconnectNonce])
+
+  const handleAuthSubmit = (event: { preventDefault: () => void }) => {
+    event.preventDefault()
+    const trimmed = tokenInput.trim()
+    if (!trimmed) {
+      setAuthError('Please enter a non-empty console token.')
+      return
+    }
+    saveBrowserToken(trimmed)
+    setStoredToken(trimmed)
+    setTokenInput('')
+    setAuthError(null)
+    setConnectionState('connecting')
+    setReconnectNonce((n) => n + 1)
+  }
+
+  const handleSignOut = () => {
+    saveBrowserToken('')
+    setStoredToken('')
+    setItems([])
+    setActionError(null)
+    setAuthError(null)
+    setConnectionState('connecting')
+    setReconnectNonce((n) => n + 1)
+  }
 
   const submitDecision = useCallback(
     async (planToken: string, approved: boolean, feedback: string) => {
@@ -182,13 +369,20 @@ export function CountersignConsole({
           `${apiBaseUrl}/api/reviews/${encodeURIComponent(planToken)}/decision`,
           {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: buildAuthHeaders(effectiveToken, {
+              'Content-Type': 'application/json',
+            }),
             body: JSON.stringify({
               approved,
               ...(feedback ? { feedback } : {}),
             }),
           },
         )
+        if (response.status === 401) {
+          setConnectionState('auth-required')
+          setAuthError('Session token rejected (HTTP 401). Please authenticate again.')
+          return
+        }
         if (!response.ok) {
           const text = await response.text()
           throw new Error(
@@ -216,7 +410,7 @@ export function CountersignConsole({
         setSubmittingToken(null)
       }
     },
-    [apiBaseUrl],
+    [apiBaseUrl, effectiveToken],
   )
 
   const handleInspectJson = (source: string) => {
@@ -270,7 +464,9 @@ export function CountersignConsole({
               />
               {connectionState === 'live'
                 ? `Live gateway stream (${pendingCount} awaiting approval)`
-                : 'Offline mode (use Receipt Inspector or start gateway console)'}
+                : connectionState === 'auth-required'
+                  ? 'Authentication required (enter console token)'
+                  : 'Offline mode (use Receipt Inspector or start gateway console)'}
             </div>
           </div>
         </div>
@@ -297,6 +493,15 @@ export function CountersignConsole({
           >
             Receipt Inspector
           </button>
+          {!authToken && storedToken.length > 0 && (
+            <button
+              type="button"
+              className="dc-btn"
+              onClick={handleSignOut}
+            >
+              Sign Out
+            </button>
+          )}
         </div>
       </header>
 
@@ -337,6 +542,38 @@ export function CountersignConsole({
           </aside>
 
           <main className="dc-main">
+            {connectionState === 'auth-required' && (
+              <section className="dc-auth-panel" data-testid="auth-panel">
+                <h2 className="dc-tool-name">Console Authentication Required</h2>
+                <div className="dc-brand-sub">
+                  Enter the gateway Bearer token (configured via{' '}
+                  <code>--console-token</code> or{' '}
+                  <code>DRYCOMMIT_CONSOLE_TOKEN</code>). You can also open this
+                  page with <code>#token=&lt;token&gt;</code>; the fragment is
+                  scrubbed immediately from the address bar.
+                </div>
+                {authError && (
+                  <div className="dc-alert" role="alert">
+                    <span className="dc-alert-code">AUTH_FAILED</span>
+                    <span>{authError}</span>
+                  </div>
+                )}
+                <form className="dc-auth-form" onSubmit={handleAuthSubmit}>
+                  <input
+                    type="password"
+                    className="dc-input"
+                    aria-label="Console auth token"
+                    placeholder="Bearer token"
+                    value={tokenInput}
+                    onChange={(event) => setTokenInput(event.target.value)}
+                    autoComplete="off"
+                  />
+                  <button type="submit" className="dc-btn dc-btn--approve">
+                    Authenticate
+                  </button>
+                </form>
+              </section>
+            )}
             {actionError && (
               <div className="dc-alert" role="alert">
                 <span className="dc-alert-code">DECISION_ERROR</span>

@@ -5,7 +5,7 @@ import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   DryCommitErrorCode,
   type CommitReceipt,
@@ -898,5 +898,66 @@ describe('@drycommit/mcp-gateway integration', () => {
     const committed = await commitPromise
     expect(committed.isError).toBe(false)
     expect(h.records.get('doc-1')).toBe('updated body')
+  })
+
+  it('re-schedules expiry timer instead of prematurely expiring plans with TTL > 2^31-1 ms [L2]', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(1_000_000)
+      const broker = new CountersignBroker({ mode: 'console', now: () => Date.now() })
+      const maxTimeoutMs = 2_147_483_647
+      const createdAt = Date.now()
+
+      broker.registerStaged({
+        planToken: 'long_ttl',
+        sessionId: 's1',
+        toolName: 'update_record',
+        lockedArgsPreview: '{}',
+        receipt: {
+          protocol: 'drycommit/v1',
+          executionPhase: 'REHEARSAL_ONLY_NOT_COMMITTED',
+          toolName: 'update_record',
+          planToken: 'long_ttl',
+          expiresAtEpochMs: createdAt + maxTimeoutMs + 5_000,
+          policyVerdict: 'NEEDS_HUMAN_COUNTERSIGN',
+          blastRadius: {
+            severity: 'MEDIUM',
+            summary: 'long-lived review',
+            metrics: {
+              filesCreated: 0,
+              filesModified: 1,
+              filesDeleted: 0,
+              trackedDirtyFilesTouched: 0,
+              linesAdded: 1,
+              linesRemoved: 0,
+            },
+            warnings: [],
+          },
+          diffs: [],
+          agentGuidance: 'review',
+        },
+        createdAtEpochMs: createdAt,
+        expiresAtEpochMs: createdAt + maxTimeoutMs + 5_000,
+      })
+
+      const decisionPromise = broker.requestApproval('long_ttl', 'long review')
+      let settled = false
+      void decisionPromise.then(() => {
+        settled = true
+      })
+
+      await vi.advanceTimersByTimeAsync(maxTimeoutMs)
+      expect(settled).toBe(false)
+      expect(broker.getReview('long_ttl')?.status).toBe('PENDING_COUNTERSIGN')
+
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(settled).toBe(true)
+      expect(broker.getReview('long_ttl')?.status).toBe('EXPIRED')
+      expect((await decisionPromise).approved).toBe(false)
+
+      broker.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

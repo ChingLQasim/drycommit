@@ -189,18 +189,29 @@ export class CountersignBroker {
       }
       signal?.addEventListener('abort', onAbort, { once: true })
 
-      const remainingMs = Math.max(0, existing.expiresAtEpochMs - this.now())
-      const delayMs = Math.min(remainingMs, MAX_TIMEOUT_MS)
-      expiryTimer = setTimeout(() => {
-        this.markStatus(
-          planToken,
-          'EXPIRED',
-          'Plan review expired before reviewer responded.',
-        )
-      }, delayMs)
-      expiryTimer.unref()
+      const scheduleExpiryCheck = () => {
+        const remainingMs = existing.expiresAtEpochMs - this.now()
+        if (remainingMs <= 0) {
+          this.markStatus(
+            planToken,
+            'EXPIRED',
+            'Plan review expired before reviewer responded.',
+          )
+          return
+        }
+        const delayMs = Math.min(remainingMs, MAX_TIMEOUT_MS)
+        expiryTimer = setTimeout(() => {
+          expiryTimer = undefined
+          if (this.waiters.get(planToken) !== waiter) {
+            return
+          }
+          scheduleExpiryCheck()
+        }, delayMs)
+        expiryTimer.unref()
+      }
 
       this.waiters.set(planToken, waiter)
+      scheduleExpiryCheck()
     })
   }
 

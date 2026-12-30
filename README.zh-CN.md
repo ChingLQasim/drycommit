@@ -119,7 +119,7 @@ pnpm --filter @drycommit/mcp-gateway exec drycommit-mcp-gateway \
   -- node /path/to/upstream-mcp-server.js
 ```
 
-> **平台支持说明（`BashCowDriver`）**：macOS 使用 APFS `COPYFILE_FICLONE` + `sandbox-exec` 写与网络隔离。Linux 优先使用 bubblewrap（`bwrap`）实现完整只读根与网络隔离；未安装 `bwrap` 时自动降级（阻断越界写入、动态重定向与无隔离脚本解释器，跳过依赖目录符号链接，显式警告缺少内核写隔离且无法保证真实宿主文件系统未被修改，并强制要求 `NEEDS_HUMAN_COUNTERSIGN`）。可通过 `requireWriteIsolation: true` 在缺少 OS 写隔离时直接 fail-closed 返回 `HARD_BLOCKED`。Windows 暂不支持 `BashCowDriver` 影子执行（显式返回 `HARD_BLOCKED`）。
+> **平台支持说明（`BashCowDriver`）**：macOS 使用 APFS `COPYFILE_FICLONE` + `sandbox-exec` 写与网络隔离。Linux 优先使用 bubblewrap（`bwrap`）实现完整只读根与网络隔离；未安装 `bwrap` 时自动降级（阻断越界写入、动态重定向，并一律阻断**所有**脚本解释器、嵌套 shell 与间接启动器——如 `node`、`python*`、`awk`、`xargs`、`sh`/`bash`、`eval`/`exec` 等，**含只读与工作区内调用**，因静态检查无法证明解释器不会修改宿主路径），跳过依赖目录符号链接，显式警告缺少内核写隔离且无法保证真实宿主文件系统未被修改，并强制要求 `NEEDS_HUMAN_COUNTERSIGN`。可通过 `requireWriteIsolation: true` 在缺少 OS 写隔离时直接 fail-closed 返回 `HARD_BLOCKED`。Windows 暂不支持 `BashCowDriver` 影子执行（显式返回 `HARD_BLOCKED`）。
 >
 > **MCP 网关控制台安全与鉴权**：`GET /api/health` 刻意保持免鉴权以供外部存活探针调用；当配置了 `--console-token` / `DRYCOMMIT_CONSOLE_TOKEN` 时，其余所有 `/api/*` 路由均强制要求 `Authorization: Bearer <token>`。内置 Console UI 在收到 HTTP `401` 时会弹出令牌输入框，支持 `#token=<token>` URL 片段传入（立即从地址栏擦除并写入 `sessionStorage`），并通过 `POST /api/events/ticket` 用 Bearer 令牌换取短时一次性 SSE 票据（`/api/events?ticket=...`）。兼容保留的 `/api/events?token=<token>` 查询参数可能进入 HTTP 访问日志与浏览器历史，请优先使用 `Authorization: Bearer` 或 `/api/events/ticket`。回环地址判定仅匹配字面量 `127.0.0.1`、`localhost`、`::1` 与 `[::1]`；`127.0.0.2` 或 `localhost.localdomain` 等价回环形式会被保守视为非回环并强制要求 `--console-token` / `DRYCOMMIT_CONSOLE_TOKEN`。
 

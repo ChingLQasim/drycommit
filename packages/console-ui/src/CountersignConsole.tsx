@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { BlastRadiusCard } from './BlastRadiusCard'
 import {
   DEMO_CIRCUIT_OPEN_RECEIPT,
@@ -25,6 +25,8 @@ type ConsoleTab = 'queue' | 'inspector'
 type ConnectionState = 'connecting' | 'live' | 'auth-required' | 'offline'
 
 const CONSOLE_TOKEN_STORAGE_KEY = 'drycommit.console.token'
+const BASE_RECONNECT_DELAY_MS = 2000
+const MAX_RECONNECT_DELAY_MS = 30_000
 
 function buildAuthHeaders(
   token: string,
@@ -152,6 +154,7 @@ export function CountersignConsole({
   const [tokenInput, setTokenInput] = useState('')
   const [authError, setAuthError] = useState<string | null>(null)
   const [reconnectNonce, setReconnectNonce] = useState(0)
+  const retryAttemptRef = useRef(0)
   const [submittingToken, setSubmittingToken] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
 
@@ -175,9 +178,43 @@ export function CountersignConsole({
   }, [items])
 
   useEffect(() => {
+    retryAttemptRef.current = 0
+  }, [apiBaseUrl, enableSse, effectiveToken])
+
+  useEffect(() => {
     let cancelled = false
     let source: EventSource | undefined
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+
+    const markLive = () => {
+      if (!cancelled) {
+        retryAttemptRef.current = 0
+        setConnectionState('live')
+      }
+    }
+
+    const scheduleReconnect = () => {
+      if (
+        cancelled ||
+        !enableSse ||
+        typeof EventSource === 'undefined' ||
+        reconnectTimer !== undefined
+      ) {
+        return
+      }
+      const attempt = retryAttemptRef.current
+      retryAttemptRef.current = attempt + 1
+      const delayMs = Math.min(
+        BASE_RECONNECT_DELAY_MS * 2 ** Math.min(attempt, 4),
+        MAX_RECONNECT_DELAY_MS,
+      )
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = undefined
+        if (!cancelled) {
+          setReconnectNonce((n) => n + 1)
+        }
+      }, delayMs)
+    }
 
     const connect = async () => {
       if (typeof fetch !== 'function') {
@@ -218,7 +255,7 @@ export function CountersignConsole({
         setAuthError(null)
 
         if (!enableSse || typeof EventSource === 'undefined') {
-          setConnectionState('live')
+          markLive()
           return
         }
 
@@ -253,9 +290,7 @@ export function CountersignConsole({
 
         source = new EventSource(sseUrl)
         source.addEventListener('open', () => {
-          if (!cancelled) {
-            setConnectionState('live')
-          }
+          markLive()
         })
         source.addEventListener('snapshot', (event) => {
           try {
@@ -264,7 +299,7 @@ export function CountersignConsole({
             ) as ReviewsSnapshotPayload
             if (!cancelled && Array.isArray(snap.items)) {
               setItems(snap.items.filter(isValidPendingReviewItem))
-              setConnectionState('live')
+              markLive()
             }
           } catch {
             // Ignore malformed SSE payloads.
@@ -305,21 +340,14 @@ export function CountersignConsole({
             return
           }
           setConnectionState('offline')
-          if (effectiveToken) {
-            source?.close()
-            source = undefined
-            reconnectTimer = setTimeout(() => {
-              if (!cancelled) {
-                setReconnectNonce((n) => n + 1)
-              }
-            }, 2000)
-          }
+          source?.close()
+          source = undefined
+          scheduleReconnect()
         })
-
-        setConnectionState('live')
       } catch {
         if (!cancelled) {
           setConnectionState('offline')
+          scheduleReconnect()
         }
       }
     }
@@ -346,6 +374,7 @@ export function CountersignConsole({
     setStoredToken(trimmed)
     setTokenInput('')
     setAuthError(null)
+    retryAttemptRef.current = 0
     setConnectionState('connecting')
     setReconnectNonce((n) => n + 1)
   }
@@ -356,6 +385,7 @@ export function CountersignConsole({
     setItems([])
     setActionError(null)
     setAuthError(null)
+    retryAttemptRef.current = 0
     setConnectionState('connecting')
     setReconnectNonce((n) => n + 1)
   }
@@ -466,7 +496,9 @@ export function CountersignConsole({
                 ? `Live gateway stream (${pendingCount} awaiting approval)`
                 : connectionState === 'auth-required'
                   ? 'Authentication required (enter console token)'
-                  : 'Offline mode (use Receipt Inspector or start gateway console)'}
+                  : connectionState === 'connecting'
+                    ? 'Connecting to gateway stream...'
+                    : 'Offline mode (use Receipt Inspector or start gateway console)'}
             </div>
           </div>
         </div>

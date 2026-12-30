@@ -63,6 +63,12 @@ describe('BashCowDriver hardening', () => {
       'F=/tmp/drycommit-var; echo hi > $F',
       "sed -i '' 's/a/b/' /tmp/drycommit-sed",
       'echo note.txt | xargs rm',
+      // Degraded mode unconditionally blocks all script interpreters, nested shells,
+      // and indirect launchers (including read-only or workspace-local invocations).
+      'node script.js',
+      "awk '{print}' note.txt",
+      'grep hello note.txt | xargs cat',
+      'eval echo hi',
     ]
     for (const command of blockedCommands) {
       const blocked = await driver.rehearse({ command, workspaceRoot: ws })

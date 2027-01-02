@@ -441,7 +441,7 @@ describe('@drycommit/mcp-gateway integration', () => {
     expect(h.stats.updateRecordCalls).toBe(0)
   })
 
-  it('bounds CountersignBroker history while preserving pending items and clears on dispose [M1]', () => {
+  it('bounds CountersignBroker history while preserving pending items and clears on dispose', () => {
     const broker = new CountersignBroker({ mode: 'console', maxHistoryItems: 2 })
     const makeItem = (token: string) => ({
       planToken: token,
@@ -487,7 +487,7 @@ describe('@drycommit/mcp-gateway integration', () => {
     expect(broker.listReviews()).toEqual([])
   })
 
-  it('invalidates upstream-call token when commit throws to prevent duplicate side effects [M2]', async () => {
+  it('invalidates upstream-call token when commit throws to prevent duplicate side effects', async () => {
     let calls = 0
     const upstream = new Server(
       { name: 'flaky-upstream', version: '0.1.0' },
@@ -555,7 +555,7 @@ describe('@drycommit/mcp-gateway integration', () => {
     expect(calls).toBe(1)
   })
 
-  it('enforces authToken on non-loopback ReviewHttpServer and survives broken SSE streams [M5]', async () => {
+  it('enforces authToken on non-loopback ReviewHttpServer and survives broken SSE streams', async () => {
     const broker = new CountersignBroker({ mode: 'console' })
     const unauth = new ReviewHttpServer({ broker, host: '0.0.0.0', port: 0 })
     await expect(unauth.start()).rejects.toThrow(/non-loopback/)
@@ -587,6 +587,7 @@ describe('@drycommit/mcp-gateway integration', () => {
       signal: ac.signal,
     })
     expect(sse.status).toBe(200)
+    expect(sse.headers.get('x-accel-buffering')).toBe('no')
     ac.abort()
     broker.registerStaged({
       planToken: 'pln_sse_test',
@@ -621,7 +622,7 @@ describe('@drycommit/mcp-gateway integration', () => {
     })
   })
 
-  it('respects policy.minLinesForShrinkage in preflight path [L1] and rejects invalid regexes at startup [L5]', async () => {
+  it('respects policy.minLinesForShrinkage in preflight path and rejects invalid regexes at startup', async () => {
     expect(() =>
       validateAndCompilePolicy({
         rules: [{ match: 're:[unclosed', mode: 'rehearse' }],
@@ -694,7 +695,7 @@ describe('@drycommit/mcp-gateway integration', () => {
     expect(receiptCustom.blastRadius.warnings.some((w) => w.includes('shrinks target'))).toBe(true)
   })
 
-  it('issues single-use SSE tickets, emits review-removed on prune, and enforces maxPendingItems + expiry [H1/M2]', async () => {
+  it('issues single-use SSE tickets, emits review-removed on prune, and enforces maxPendingItems + expiry', async () => {
     let now = 1_000_000
     const events: Array<{ type: string; planToken?: string }> = []
     const broker = new CountersignBroker({
@@ -827,7 +828,7 @@ describe('@drycommit/mcp-gateway integration', () => {
     serverBroker.dispose()
   })
 
-  it('completes end-to-end authenticated gateway approval via /api/events/ticket and Bearer decision [H1]', async () => {
+  it('completes end-to-end authenticated gateway approval via /api/events/ticket and Bearer decision', async () => {
     const h = await createHarness({ withHttpConsole: true, authToken: 'e2e-token' })
     const url = h.reviewServer!.url
 
@@ -900,46 +901,49 @@ describe('@drycommit/mcp-gateway integration', () => {
     expect(h.records.get('doc-1')).toBe('updated body')
   })
 
-  it('re-schedules expiry timer instead of prematurely expiring plans with TTL > 2^31-1 ms [L2]', async () => {
+  it('re-schedules expiry timer for TTL > 2^31-1 ms and cancels chained timers on decision or dispose', async () => {
     vi.useFakeTimers()
     try {
       vi.setSystemTime(1_000_000)
       const broker = new CountersignBroker({ mode: 'console', now: () => Date.now() })
       const maxTimeoutMs = 2_147_483_647
-      const createdAt = Date.now()
 
-      broker.registerStaged({
-        planToken: 'long_ttl',
-        sessionId: 's1',
-        toolName: 'update_record',
-        lockedArgsPreview: '{}',
-        receipt: {
-          protocol: 'drycommit/v1',
-          executionPhase: 'REHEARSAL_ONLY_NOT_COMMITTED',
+      const makeItem = (planToken: string) => {
+        const now = Date.now()
+        return {
+          planToken,
+          sessionId: 's1',
           toolName: 'update_record',
-          planToken: 'long_ttl',
-          expiresAtEpochMs: createdAt + maxTimeoutMs + 5_000,
-          policyVerdict: 'NEEDS_HUMAN_COUNTERSIGN',
-          blastRadius: {
-            severity: 'MEDIUM',
-            summary: 'long-lived review',
-            metrics: {
-              filesCreated: 0,
-              filesModified: 1,
-              filesDeleted: 0,
-              trackedDirtyFilesTouched: 0,
-              linesAdded: 1,
-              linesRemoved: 0,
+          lockedArgsPreview: '{}',
+          receipt: {
+            protocol: 'drycommit/v1' as const,
+            executionPhase: 'REHEARSAL_ONLY_NOT_COMMITTED' as const,
+            toolName: 'update_record',
+            planToken,
+            expiresAtEpochMs: now + maxTimeoutMs + 5_000,
+            policyVerdict: 'NEEDS_HUMAN_COUNTERSIGN' as const,
+            blastRadius: {
+              severity: 'MEDIUM' as const,
+              summary: 'long-lived review',
+              metrics: {
+                filesCreated: 0,
+                filesModified: 1,
+                filesDeleted: 0,
+                trackedDirtyFilesTouched: 0,
+                linesAdded: 1,
+                linesRemoved: 0,
+              },
+              warnings: [],
             },
-            warnings: [],
+            diffs: [],
+            agentGuidance: 'review',
           },
-          diffs: [],
-          agentGuidance: 'review',
-        },
-        createdAtEpochMs: createdAt,
-        expiresAtEpochMs: createdAt + maxTimeoutMs + 5_000,
-      })
+          createdAtEpochMs: now,
+          expiresAtEpochMs: now + maxTimeoutMs + 5_000,
+        }
+      }
 
+      broker.registerStaged(makeItem('long_ttl'))
       const decisionPromise = broker.requestApproval('long_ttl', 'long review')
       let settled = false
       void decisionPromise.then(() => {
@@ -954,8 +958,25 @@ describe('@drycommit/mcp-gateway integration', () => {
       expect(settled).toBe(true)
       expect(broker.getReview('long_ttl')?.status).toBe('EXPIRED')
       expect((await decisionPromise).approved).toBe(false)
+      expect(vi.getTimerCount()).toBe(0)
 
+      // Mid-TTL submitDecision cancels the chained expiry timer cleanly.
+      broker.registerStaged(makeItem('long_ttl_approved'))
+      const approvedPromise = broker.requestApproval('long_ttl_approved', 'approve early')
+      expect(vi.getTimerCount()).toBe(1)
+      broker.submitDecision('long_ttl_approved', { approved: true })
+      expect((await approvedPromise).approved).toBe(true)
+      expect(vi.getTimerCount()).toBe(0)
+      await vi.advanceTimersByTimeAsync(maxTimeoutMs + 10_000)
+      expect(broker.getReview('long_ttl_approved')?.status).toBe('APPROVED')
+
+      // Mid-TTL dispose cancels remaining chained expiry timers cleanly.
+      broker.registerStaged(makeItem('long_ttl_disposed'))
+      const disposedPromise = broker.requestApproval('long_ttl_disposed', 'shutdown early')
+      expect(vi.getTimerCount()).toBe(1)
       broker.dispose()
+      expect((await disposedPromise).approved).toBe(false)
+      expect(vi.getTimerCount()).toBe(0)
     } finally {
       vi.useRealTimers()
     }

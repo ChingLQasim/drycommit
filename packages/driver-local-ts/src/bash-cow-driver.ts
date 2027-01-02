@@ -359,7 +359,7 @@ export class BashCowDriver {
         blastRadius: {
           severity: 'CRITICAL',
           summary:
-            'Blocked out-of-workspace writes, dynamic redirections, or unisolated script interpreters because host lacks OS write-isolation sandbox (install bwrap on Linux).',
+            'Blocked out-of-workspace writes, dynamic redirections, or script interpreters, nested shells, and indirect launchers in degraded mode (all interpreter, nested shell, and indirect launcher invocations are blocked regardless of read-only or workspace-local paths because host lacks OS write-isolation sandbox; install bwrap on Linux).',
           metrics: {
             filesCreated: 0,
             filesModified: 0,
@@ -369,7 +369,7 @@ export class BashCowDriver {
             linesRemoved: 0,
           },
           warnings: [
-            'CRITICAL: Without sandbox-exec or bubblewrap (bwrap), out-of-workspace writes, dynamic redirections, and script interpreters could mutate the real host filesystem during rehearsal.',
+            'CRITICAL: Without sandbox-exec or bubblewrap (bwrap), degraded mode unconditionally blocks out-of-workspace writes, dynamic redirections, and all script interpreters, nested shells, and indirect launchers (including read-only or workspace-local invocations) because static checks cannot guarantee they will not mutate the real host filesystem during rehearsal.',
           ],
         },
         diffs: [],

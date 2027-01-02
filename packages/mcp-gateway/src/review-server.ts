@@ -244,6 +244,7 @@ export class ReviewHttpServer {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
           Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
         })
         this.activeSseClients.add(res)
         const cleanup = () => {

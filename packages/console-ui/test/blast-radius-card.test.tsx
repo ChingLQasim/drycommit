@@ -154,7 +154,7 @@ describe('@drycommit/console-ui', () => {
     expect(screen.getByRole('alert').textContent).toContain('INVALID_RECEIPT_JSON')
   })
 
-  it('ignores malformed SSE review-updated payloads without crashing and accepts valid updates [M3]', async () => {
+  it('ignores malformed SSE review-updated payloads without crashing and accepts valid updates', async () => {
     const listeners = new Map<string, Array<(ev: { data?: string }) => void>>()
     class MockEventSource {
       public constructor(_url: string) {}
@@ -213,7 +213,7 @@ describe('@drycommit/console-ui', () => {
     })
   })
 
-  it('handles HTTP 401 auth prompt, exchanges Bearer token for SSE ticket, and sends auth on decisions [H1]', async () => {
+  it('handles HTTP 401 auth prompt, exchanges Bearer token for SSE ticket, and sends auth on decisions', async () => {
     window.sessionStorage.clear()
     const createdSseUrls: string[] = []
     class MockEventSource {
@@ -296,7 +296,7 @@ describe('@drycommit/console-ui', () => {
     window.sessionStorage.clear()
   })
 
-  it('extracts #token fragment into sessionStorage and scrubs URL hash [H1]', async () => {
+  it('extracts #token fragment into sessionStorage and scrubs URL hash', async () => {
     window.sessionStorage.clear()
     const replaceSpy = vi.spyOn(window.history, 'replaceState')
     window.location.hash = '#token=hash-secret-42'
@@ -341,7 +341,7 @@ describe('@drycommit/console-ui', () => {
     window.sessionStorage.clear()
   })
 
-  it('stays in connecting state until SSE open or snapshot fires [L1]', async () => {
+  it('stays in connecting state until SSE open or snapshot fires', async () => {
     const listeners = new Map<string, Array<(ev: { data?: string }) => void>>()
     let eventSourceCreated = false
     class MockEventSource {
@@ -381,27 +381,34 @@ describe('@drycommit/console-ui', () => {
     })
   })
 
-  it('reconnects with exponential backoff after /api/reviews fetch failures and skips auto-retry on 401 [M1]', async () => {
+  it('reconnects with exponential backoff, resets on open or token change, cleans up timers on unmount, and skips auto-retry on 401', async () => {
     vi.useFakeTimers()
-    const listeners = new Map<string, Array<(ev: { data?: string }) => void>>()
-    let eventSourceCreated = false
+    const listenersBySource: Array<Map<string, Array<(ev: { data?: string }) => void>>> = []
     class MockEventSource {
+      public readonly listeners = new Map<string, Array<(ev: { data?: string }) => void>>()
       public constructor(_url: string) {
-        eventSourceCreated = true
+        listenersBySource.push(this.listeners)
       }
       public addEventListener(type: string, cb: (ev: { data?: string }) => void) {
-        const list = listeners.get(type) ?? []
+        const list = this.listeners.get(type) ?? []
         list.push(cb)
-        listeners.set(type, list)
+        this.listeners.set(type, list)
       }
       public close() {}
     }
     vi.stubGlobal('EventSource', MockEventSource)
 
     let reviewAttempts = 0
-    const fetchMock = vi.fn(async () => {
+    let failAll = false
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/events/ticket')) {
+        return new Response(
+          JSON.stringify({ authRequired: true, ticket: 'sse_tok_reset' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
       reviewAttempts += 1
-      if (reviewAttempts <= 2) {
+      if (failAll || reviewAttempts <= 2 || reviewAttempts === 4) {
         throw new TypeError('Failed to fetch')
       }
       return new Response(JSON.stringify({ items: [DEMO_REVIEW_ITEMS[0]] }), {
@@ -411,20 +418,23 @@ describe('@drycommit/console-ui', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
 
-    render(<CountersignConsole apiBaseUrl="http://127.0.0.1:4318" enableSse />)
+    const { rerender, unmount } = render(
+      <CountersignConsole apiBaseUrl="http://127.0.0.1:4318" enableSse />,
+    )
 
     await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
+      await vi.advanceTimersByTimeAsync(0)
     })
     expect(reviewAttempts).toBe(1)
     expect(screen.getByText(/Offline mode/i)).toBeTruthy()
+    expect(screen.getByText(/retrying in 2s/i)).toBeTruthy()
 
-    // First retry fires after 2000ms.
+    // First retry fires after 2000ms and advances backoff to 4s.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2000)
     })
     expect(reviewAttempts).toBe(2)
+    expect(screen.getByText(/retrying in 4s/i)).toBeTruthy()
 
     // Second retry uses 4000ms backoff, so after 2000ms it must not have fired yet.
     await act(async () => {
@@ -437,10 +447,10 @@ describe('@drycommit/console-ui', () => {
       await vi.advanceTimersByTimeAsync(2000)
     })
     expect(reviewAttempts).toBe(3)
-    expect(eventSourceCreated).toBe(true)
+    expect(listenersBySource).toHaveLength(1)
 
     act(() => {
-      for (const cb of listeners.get('open') ?? []) {
+      for (const cb of listenersBySource[0]?.get('open') ?? []) {
         cb({})
       }
     })
@@ -449,8 +459,46 @@ describe('@drycommit/console-ui', () => {
       DEMO_WILDCARD_DELETE_RECEIPT.planToken,
     )
 
+    // After SSE open resets backoff, a subsequent error retries in 2s (not 8s).
+    act(() => {
+      for (const cb of listenersBySource[0]?.get('error') ?? []) {
+        cb({})
+      }
+    })
+    expect(screen.getByText(/Offline mode/i)).toBeTruthy()
+    expect(screen.getByText(/retrying in 2s/i)).toBeTruthy()
+
+    // Attempt 4 fails, leaving a 4s reconnect timer pending.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000)
+    })
+    expect(reviewAttempts).toBe(4)
+    expect(screen.getByText(/retrying in 4s/i)).toBeTruthy()
+
+    // Changing authToken cancels the old timer and resets backoff to 2s on failure.
+    failAll = true
+    rerender(
+      <CountersignConsole
+        apiBaseUrl="http://127.0.0.1:4318"
+        authToken="fresh-token"
+        enableSse
+      />,
+    )
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(reviewAttempts).toBe(5)
+    expect(screen.getByText(/retrying in 2s/i)).toBeTruthy()
+
+    // Unmounting while a reconnect timer is pending clears it and stops retries.
+    unmount()
+    expect(vi.getTimerCount()).toBe(0)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000)
+    })
+    expect(reviewAttempts).toBe(5)
+
     // HTTP 401 must NOT auto-retry.
-    cleanup()
     const authFetchMock = vi.fn(
       async () => new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 }),
     )
@@ -458,11 +506,11 @@ describe('@drycommit/console-ui', () => {
 
     render(<CountersignConsole apiBaseUrl="http://127.0.0.1:4318" enableSse />)
     await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
+      await vi.advanceTimersByTimeAsync(0)
     })
     expect(screen.getByTestId('auth-panel')).toBeTruthy()
     expect(authFetchMock).toHaveBeenCalledTimes(1)
+    expect(vi.getTimerCount()).toBe(0)
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(30_000)
@@ -470,7 +518,7 @@ describe('@drycommit/console-ui', () => {
     expect(authFetchMock).toHaveBeenCalledTimes(1)
   })
 
-  it('retries transient /api/events/ticket 500 without falling back to ?token= while keeping REST decisions actionable [L4]', async () => {
+  it('retries transient /api/events/ticket 500 without falling back to ?token= while keeping REST decisions actionable', async () => {
     vi.useFakeTimers()
     const createdSseUrls: string[] = []
     const listeners = new Map<string, Array<(ev: { data?: string }) => void>>()
@@ -532,9 +580,7 @@ describe('@drycommit/console-ui', () => {
     )
 
     await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-      await Promise.resolve()
+      await vi.advanceTimersByTimeAsync(0)
     })
 
     // Plan loaded from REST stays visible, and NO ?token= query downgrade happens.
@@ -546,8 +592,7 @@ describe('@drycommit/console-ui', () => {
     // Reviewer can still approve over REST while SSE ticket retries.
     fireEvent.click(screen.getByRole('button', { name: /Approve & Commit/i }))
     await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
+      await vi.advanceTimersByTimeAsync(0)
     })
     expect(screen.getByTestId('review-status-badge').textContent).toBe('APPROVED')
 
@@ -565,5 +610,146 @@ describe('@drycommit/console-ui', () => {
       }
     })
     expect(screen.getByText(/Live gateway stream/i)).toBeTruthy()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('reconnects in REST-only mode after transient /api/reviews failure and stops retrying once live', async () => {
+    vi.useFakeTimers()
+    let attempts = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        attempts += 1
+        if (attempts === 1) {
+          throw new TypeError('Network unavailable')
+        }
+        return new Response(JSON.stringify({ items: [DEMO_REVIEW_ITEMS[0]] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }),
+    )
+
+    render(
+      <CountersignConsole
+        apiBaseUrl="http://127.0.0.1:4318"
+        enableSse={false}
+      />,
+    )
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(attempts).toBe(1)
+    expect(screen.getByText(/Offline mode/i)).toBeTruthy()
+    expect(screen.getByText(/retrying in 2s/i)).toBeTruthy()
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000)
+    })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(attempts).toBe(2)
+    expect(screen.getByText(/Live gateway stream/i)).toBeTruthy()
+    expect(screen.getByTestId('plan-token').textContent).toBe(
+      DEMO_WILDCARD_DELETE_RECEIPT.planToken,
+    )
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('aborts hanging /api/reviews fetches and recovers from hanging EventSource connections via watchdog', async () => {
+    vi.useFakeTimers()
+    let closedCount = 0
+    const sources: Array<{ listeners: Map<string, Array<(ev: { data?: string }) => void>> }> = []
+    class MockEventSource {
+      public readonly listeners = new Map<string, Array<(ev: { data?: string }) => void>>()
+      public constructor(_url: string) {
+        sources.push(this)
+      }
+      public addEventListener(type: string, cb: (ev: { data?: string }) => void) {
+        const list = this.listeners.get(type) ?? []
+        list.push(cb)
+        this.listeners.set(type, list)
+      }
+      public close() {
+        closedCount += 1
+      }
+    }
+    vi.stubGlobal('EventSource', MockEventSource)
+
+    let fetchAttempts = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+        fetchAttempts += 1
+        if (fetchAttempts === 1) {
+          // Hang until the console's AbortController times out.
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(new DOMException('The operation was aborted.', 'AbortError'))
+            })
+          })
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [DEMO_REVIEW_ITEMS[0]] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        )
+      }),
+    )
+
+    render(<CountersignConsole apiBaseUrl="http://127.0.0.1:4318" enableSse />)
+
+    // Still waiting just before the 10s request timeout.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(9999)
+    })
+    expect(screen.getByText(/Connecting to gateway stream/i)).toBeTruthy()
+    expect(fetchAttempts).toBe(1)
+
+    // At 10s, fetch aborts and enters offline backoff.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1)
+    })
+    expect(screen.getByText(/Offline mode/i)).toBeTruthy()
+    expect(screen.getByText(/retrying in 2s/i)).toBeTruthy()
+
+    // After 2s, fetch succeeds and opens EventSource #1, which hangs without open/error.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000)
+    })
+    expect(fetchAttempts).toBe(2)
+    expect(sources).toHaveLength(1)
+    expect(screen.getByText(/Connecting to gateway stream/i)).toBeTruthy()
+
+    // Still connecting just before the 15s SSE watchdog.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(14_999)
+    })
+    expect(closedCount).toBe(0)
+    expect(screen.getByText(/Connecting to gateway stream/i)).toBeTruthy()
+
+    // At 15s, watchdog closes hung EventSource #1 and schedules a 4s reconnect (backoff was at attempt 1 from the earlier fetch timeout).
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1)
+    })
+    expect(closedCount).toBe(1)
+    expect(screen.getByText(/Offline mode/i)).toBeTruthy()
+    expect(screen.getByText(/retrying in 4s/i)).toBeTruthy()
+
+    // Retry opens EventSource #2, which fires open cleanly.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4000)
+    })
+    expect(sources).toHaveLength(2)
+    act(() => {
+      for (const cb of sources[1]?.listeners.get('open') ?? []) {
+        cb({})
+      }
+    })
+    expect(screen.getByText(/Live gateway stream/i)).toBeTruthy()
+    expect(vi.getTimerCount()).toBe(0)
   })
 })

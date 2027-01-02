@@ -27,6 +27,8 @@ type ConnectionState = 'connecting' | 'live' | 'auth-required' | 'offline'
 const CONSOLE_TOKEN_STORAGE_KEY = 'drycommit.console.token'
 const BASE_RECONNECT_DELAY_MS = 2000
 const MAX_RECONNECT_DELAY_MS = 30_000
+const REQUEST_TIMEOUT_MS = 10_000
+const SSE_CONNECT_TIMEOUT_MS = 15_000
 
 function buildAuthHeaders(
   token: string,
@@ -154,7 +156,10 @@ export function CountersignConsole({
   const [tokenInput, setTokenInput] = useState('')
   const [authError, setAuthError] = useState<string | null>(null)
   const [reconnectNonce, setReconnectNonce] = useState(0)
+  const [nextRetryDelayMs, setNextRetryDelayMs] = useState<number | null>(null)
   const retryAttemptRef = useRef(0)
+  const connectionIdentityRef = useRef<string | null>(null)
+  const decisionSeqRef = useRef(0)
   const [submittingToken, setSubmittingToken] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
 
@@ -178,39 +183,84 @@ export function CountersignConsole({
   }, [items])
 
   useEffect(() => {
-    retryAttemptRef.current = 0
-  }, [apiBaseUrl, enableSse, effectiveToken])
+    const connectionIdentity = `${apiBaseUrl}\0${enableSse ? '1' : '0'}\0${effectiveToken}`
+    if (connectionIdentityRef.current !== connectionIdentity) {
+      connectionIdentityRef.current = connectionIdentity
+      retryAttemptRef.current = 0
+    }
 
-  useEffect(() => {
     let cancelled = false
     let source: EventSource | undefined
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+    let connectTimeoutTimer: ReturnType<typeof setTimeout> | undefined
+    let activeFetchController: AbortController | undefined
+    let activeFetchTimeout: ReturnType<typeof setTimeout> | undefined
+
+    const clearConnectTimeout = () => {
+      if (connectTimeoutTimer !== undefined) {
+        clearTimeout(connectTimeoutTimer)
+        connectTimeoutTimer = undefined
+      }
+    }
+
+    const clearFetchAbort = () => {
+      if (activeFetchTimeout !== undefined) {
+        clearTimeout(activeFetchTimeout)
+        activeFetchTimeout = undefined
+      }
+      activeFetchController = undefined
+    }
+
+    const fetchWithTimeout = async <T,>(
+      url: string,
+      init: RequestInit | undefined,
+      handleResponse: (response: Response) => Promise<T>,
+    ): Promise<T> => {
+      const controller = new AbortController()
+      activeFetchController = controller
+      activeFetchTimeout = setTimeout(() => {
+        controller.abort()
+      }, REQUEST_TIMEOUT_MS)
+      try {
+        const response = await fetch(url, {
+          ...(init ?? {}),
+          signal: controller.signal,
+        })
+        return await handleResponse(response)
+      } finally {
+        if (activeFetchController === controller) {
+          clearFetchAbort()
+        }
+      }
+    }
 
     const markLive = () => {
       if (!cancelled) {
+        clearConnectTimeout()
         retryAttemptRef.current = 0
+        setNextRetryDelayMs(null)
         setConnectionState('live')
       }
     }
 
     const scheduleReconnect = () => {
-      if (
-        cancelled ||
-        !enableSse ||
-        typeof EventSource === 'undefined' ||
-        reconnectTimer !== undefined
-      ) {
+      if (cancelled || reconnectTimer !== undefined) {
         return
       }
       const attempt = retryAttemptRef.current
-      retryAttemptRef.current = attempt + 1
       const delayMs = Math.min(
-        BASE_RECONNECT_DELAY_MS * 2 ** Math.min(attempt, 4),
+        BASE_RECONNECT_DELAY_MS * 2 ** attempt,
         MAX_RECONNECT_DELAY_MS,
       )
+      if (delayMs < MAX_RECONNECT_DELAY_MS) {
+        retryAttemptRef.current = attempt + 1
+      }
+      setNextRetryDelayMs(delayMs)
       reconnectTimer = setTimeout(() => {
         reconnectTimer = undefined
         if (!cancelled) {
+          setNextRetryDelayMs(null)
+          setConnectionState('connecting')
           setReconnectNonce((n) => n + 1)
         }
       }, delayMs)
@@ -219,38 +269,69 @@ export function CountersignConsole({
     const connect = async () => {
       if (typeof fetch !== 'function') {
         if (!cancelled) {
+          setNextRetryDelayMs(null)
           setConnectionState('offline')
         }
         return
       }
 
       try {
-        const response = await fetch(
+        const startDecisionSeq = decisionSeqRef.current
+        const reviewsResult = await fetchWithTimeout(
           `${apiBaseUrl}/api/reviews`,
           effectiveToken
             ? { headers: buildAuthHeaders(effectiveToken) }
             : undefined,
+          async (response) => {
+            if (response.status === 401) {
+              return { kind: 'auth-required' as const }
+            }
+            if (!response.ok) {
+              throw new Error(`HTTP ${response.status}`)
+            }
+            const payload = (await response.json()) as ReviewsSnapshotPayload
+            return { kind: 'ok' as const, payload }
+          },
         )
-        if (response.status === 401) {
-          if (!cancelled) {
-            setConnectionState('auth-required')
-            setAuthError(
-              effectiveToken
-                ? 'Invalid console token (HTTP 401). Please verify your token and try again.'
-                : null,
-            )
-          }
-          return
-        }
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`)
-        }
-        const payload = (await response.json()) as ReviewsSnapshotPayload
         if (cancelled) {
           return
         }
-        if (Array.isArray(payload.items)) {
-          setItems(payload.items.filter(isValidPendingReviewItem))
+        if (reviewsResult.kind === 'auth-required') {
+          setNextRetryDelayMs(null)
+          setConnectionState('auth-required')
+          setAuthError(
+            effectiveToken
+              ? 'Invalid console token (HTTP 401). Please verify your token and try again.'
+              : null,
+          )
+          return
+        }
+        if (Array.isArray(reviewsResult.payload.items)) {
+          const incoming = reviewsResult.payload.items.filter(
+            isValidPendingReviewItem,
+          )
+          if (decisionSeqRef.current === startDecisionSeq) {
+            setItems(incoming)
+          } else {
+            // Preserve local decisions committed while this snapshot fetch was in flight.
+            setItems((current) => {
+              const decidedByToken = new Map(
+                current
+                  .filter(
+                    (item) =>
+                      item.status === 'APPROVED' || item.status === 'REJECTED',
+                  )
+                  .map((item) => [item.planToken, item]),
+              )
+              return incoming.map((item) =>
+                (item.status === 'PENDING_COUNTERSIGN' ||
+                  item.status === 'STAGED') &&
+                decidedByToken.has(item.planToken)
+                  ? decidedByToken.get(item.planToken)!
+                  : item,
+              )
+            })
+          }
         }
         setAuthError(null)
 
@@ -261,27 +342,44 @@ export function CountersignConsole({
 
         let sseUrl = `${apiBaseUrl}/api/events`
         if (effectiveToken) {
-          const ticketRes = await fetch(`${apiBaseUrl}/api/events/ticket`, {
-            method: 'POST',
-            headers: buildAuthHeaders(effectiveToken),
-          })
-          if (ticketRes.status === 401) {
-            if (!cancelled) {
-              setConnectionState('auth-required')
-              setAuthError('Invalid console token (HTTP 401).')
-            }
+          const ticketResult = await fetchWithTimeout(
+            `${apiBaseUrl}/api/events/ticket`,
+            {
+              method: 'POST',
+              headers: buildAuthHeaders(effectiveToken),
+            },
+            async (ticketRes) => {
+              if (ticketRes.status === 401) {
+                return { kind: 'auth-required' as const }
+              }
+              if (ticketRes.ok) {
+                const ticketData = (await ticketRes.json()) as SseTicketResponse
+                return {
+                  kind: 'url' as const,
+                  sseUrl: ticketData.ticket
+                    ? `${apiBaseUrl}/api/events?ticket=${encodeURIComponent(ticketData.ticket)}`
+                    : sseUrl,
+                }
+              }
+              if (ticketRes.status === 404) {
+                return {
+                  kind: 'url' as const,
+                  sseUrl: `${apiBaseUrl}/api/events?token=${encodeURIComponent(effectiveToken)}`,
+                }
+              }
+              throw new Error(`Ticket request failed (HTTP ${ticketRes.status})`)
+            },
+          )
+          if (cancelled) {
             return
           }
-          if (ticketRes.ok) {
-            const ticketData = (await ticketRes.json()) as SseTicketResponse
-            if (ticketData.ticket) {
-              sseUrl = `${apiBaseUrl}/api/events?ticket=${encodeURIComponent(ticketData.ticket)}`
-            }
-          } else if (ticketRes.status === 404) {
-            sseUrl = `${apiBaseUrl}/api/events?token=${encodeURIComponent(effectiveToken)}`
-          } else {
-            throw new Error(`Ticket request failed (HTTP ${ticketRes.status})`)
+          if (ticketResult.kind === 'auth-required') {
+            setNextRetryDelayMs(null)
+            setConnectionState('auth-required')
+            setAuthError('Invalid console token (HTTP 401).')
+            return
           }
+          sseUrl = ticketResult.sseUrl
         }
 
         if (cancelled) {
@@ -336,6 +434,7 @@ export function CountersignConsole({
           }
         })
         source.addEventListener('error', () => {
+          clearConnectTimeout()
           if (cancelled) {
             return
           }
@@ -344,7 +443,19 @@ export function CountersignConsole({
           source = undefined
           scheduleReconnect()
         })
+
+        connectTimeoutTimer = setTimeout(() => {
+          connectTimeoutTimer = undefined
+          if (cancelled) {
+            return
+          }
+          setConnectionState('offline')
+          source?.close()
+          source = undefined
+          scheduleReconnect()
+        }, SSE_CONNECT_TIMEOUT_MS)
       } catch {
+        clearConnectTimeout()
         if (!cancelled) {
           setConnectionState('offline')
           scheduleReconnect()
@@ -356,10 +467,14 @@ export function CountersignConsole({
 
     return () => {
       cancelled = true
+      clearConnectTimeout()
+      activeFetchController?.abort()
+      clearFetchAbort()
       if (reconnectTimer !== undefined) {
         clearTimeout(reconnectTimer)
       }
       source?.close()
+      source = undefined
     }
   }, [apiBaseUrl, enableSse, effectiveToken, reconnectNonce])
 
@@ -374,7 +489,8 @@ export function CountersignConsole({
     setStoredToken(trimmed)
     setTokenInput('')
     setAuthError(null)
-    retryAttemptRef.current = 0
+    connectionIdentityRef.current = null
+    setNextRetryDelayMs(null)
     setConnectionState('connecting')
     setReconnectNonce((n) => n + 1)
   }
@@ -385,7 +501,8 @@ export function CountersignConsole({
     setItems([])
     setActionError(null)
     setAuthError(null)
-    retryAttemptRef.current = 0
+    connectionIdentityRef.current = null
+    setNextRetryDelayMs(null)
     setConnectionState('connecting')
     setReconnectNonce((n) => n + 1)
   }
@@ -420,6 +537,7 @@ export function CountersignConsole({
           )
         }
         const decision = (await response.json()) as ReviewDecisionResponse
+        decisionSeqRef.current += 1
         setItems((current) =>
           current.map((item) =>
             item.planToken === planToken
@@ -498,7 +616,9 @@ export function CountersignConsole({
                   ? 'Authentication required (enter console token)'
                   : connectionState === 'connecting'
                     ? 'Connecting to gateway stream...'
-                    : 'Offline mode (use Receipt Inspector or start gateway console)'}
+                    : nextRetryDelayMs !== null
+                      ? `Offline mode — retrying in ${Math.round(nextRetryDelayMs / 1000)}s (use Receipt Inspector or start gateway console)`
+                      : 'Offline mode (use Receipt Inspector or start gateway console)'}
             </div>
           </div>
         </div>

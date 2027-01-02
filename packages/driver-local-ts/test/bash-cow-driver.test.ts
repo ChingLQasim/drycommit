@@ -74,6 +74,21 @@ describe('BashCowDriver hardening', () => {
       const blocked = await driver.rehearse({ command, workspaceRoot: ws })
       expect(blocked.policyVerdict, command).toBe('HARD_BLOCKED')
       expect(blocked.artifact, command).toBeNull()
+      if (command === "awk '{print}' note.txt") {
+        expect(blocked.blastRadius.summary).toContain(
+          'script interpreters, nested shells, and indirect launchers',
+        )
+        expect(blocked.blastRadius.summary).toContain(
+          'read-only or workspace-local',
+        )
+        expect(
+          blocked.blastRadius.warnings.some(
+            (w) =>
+              w.includes('unconditionally blocks') &&
+              w.includes('read-only or workspace-local'),
+          ),
+        ).toBe(true)
+      }
     }
 
     // requireWriteIsolation must fail closed even for workspace-local commands.
